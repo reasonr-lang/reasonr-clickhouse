@@ -1,0 +1,741 @@
+package clickhouse
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"reflect"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/google/uuid"
+	"github.com/shopspring/decimal"
+
+	"github.com/tycheg/reasonr-engine/port"
+)
+
+// database is a tenant's database: an_ and the tenant's name, its letters
+// and digits kept and the rest as _xx.
+func database(t port.Tenant) string {
+	var b strings.Builder
+	b.WriteString("an_")
+	for _, r := range string(t) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case r >= 'A' && r <= 'Z':
+			b.WriteRune(r + 'a' - 'A')
+		default:
+			fmt.Fprintf(&b, "_%x", r)
+		}
+	}
+	return b.String()
+}
+
+// ident quotes a name.
+func ident(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }
+
+func rowsTable(t port.Tenant) string { return ident(database(t)) + ".rows" }
+
+// columnName is a type's field's column in the wide table.
+func columnName(typ, field string) string { return typ + "." + field }
+
+func kindType(k port.AnalyticsKind) string {
+	switch k {
+	case port.AInt, port.ADuration, port.ATime:
+		return "Int64"
+	case port.AFloat:
+		return "Float64"
+	case port.ADecimal:
+		return "Decimal(38, 18)"
+	case port.ABool:
+		return "Bool"
+	case port.AUUID:
+		return "UUID"
+	case port.ADate:
+		return "Date32"
+	case port.ATimestamp:
+		return "DateTime64(6, 'UTC')"
+	case port.AEnum:
+		return "LowCardinality(String)"
+	}
+	return "String"
+}
+
+func columnType(c port.AnalyticsColumn) string {
+	if c.List {
+		return "Array(" + kindType(c.Kind) + ")"
+	}
+	if c.Kind == port.AEnum {
+		return "LowCardinality(Nullable(String))"
+	}
+	return "Nullable(" + kindType(c.Kind) + ")"
+}
+
+// EnsureAnalytics creates the tenants' databases, the wide table and the
+// columns a model's release adds (ADD COLUMN: no row is rewritten).
+func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, tenants []port.Tenant) error {
+	for _, tenant := range tenants {
+		db := ident(database(tenant))
+		stmts := []string{
+			"CREATE DATABASE IF NOT EXISTS " + db,
+			"CREATE TABLE IF NOT EXISTS " + rowsTable(tenant) + ` (
+				type LowCardinality(String), event LowCardinality(String), at DateTime64(6, 'UTC'),
+				position UInt64, seq UInt32, id String
+			) ENGINE = MergeTree PARTITION BY toYYYYMM(at) ORDER BY (type, event, at, position, seq)`,
+			"CREATE TABLE IF NOT EXISTS " + db + ".applied (k UInt8, pos UInt64) ENGINE = ReplacingMergeTree(pos) ORDER BY k",
+		}
+		for _, t := range l.Tables {
+			for _, c := range t.Columns {
+				stmts = append(stmts, "ALTER TABLE "+rowsTable(tenant)+" ADD COLUMN IF NOT EXISTS "+ident(columnName(t.Type, c.Name))+" "+columnType(c))
+			}
+		}
+		for _, q := range stmts {
+			if err := s.conn.Exec(ctx, q); err != nil {
+				return fmt.Errorf("clickhouse: %s: %w", q, err)
+			}
+		}
+	}
+	return nil
+}
+
+// AppendAnalytics inserts a batch: a block per tenant, deduplicated by a
+// token of its rows' positions (ClickHouse has no transactions — the same
+// block repeated is the same token), then the tenant's position.
+func (s *Store) AppendAnalytics(ctx context.Context, b *port.AnalyticsBatch) error {
+	byTenant := map[port.Tenant][]port.AnalyticsRows{}
+	var order []port.Tenant
+	for _, r := range b.Rows {
+		if _, ok := byTenant[r.Tenant]; !ok {
+			order = append(order, r.Tenant)
+		}
+		byTenant[r.Tenant] = append(byTenant[r.Tenant], r)
+	}
+	for _, tenant := range order {
+		applied, err := s.AnalyticsApplied(ctx, tenant)
+		if err != nil {
+			return err
+		}
+		if err := s.insert(ctx, tenant, byTenant[tenant], applied); err != nil {
+			return err
+		}
+	}
+	for tenant, pos := range b.Applied {
+		if err := s.conn.Exec(ctx, "INSERT INTO "+ident(database(tenant))+".applied (k, pos) VALUES (0, ?)", uint64(pos)); err != nil {
+			return fmt.Errorf("clickhouse: %w", err)
+		}
+	}
+	return nil
+}
+
+// insert writes the rows of a tenant past its applied position (archived
+// rows, position 0, always) as one block.
+func (s *Store) insert(ctx context.Context, tenant port.Tenant, groups []port.AnalyticsRows, applied port.Position) error {
+	cols := map[string]bool{}
+	var names []string
+	for _, g := range groups {
+		for _, c := range g.Table.Columns {
+			n := columnName(g.Table.Type, c.Name)
+			if !cols[n] {
+				cols[n] = true
+				names = append(names, n)
+			}
+		}
+	}
+	q := "INSERT INTO " + rowsTable(tenant) + " (type, event, at, position, seq, id"
+	for _, n := range names {
+		q += ", " + ident(n)
+	}
+	q += ")"
+	h := sha256.New()
+	n := 0
+	for _, g := range groups {
+		for _, r := range g.Rows {
+			if r.Position != 0 && r.Position <= applied {
+				continue
+			}
+			var buf [16]byte
+			binary.BigEndian.PutUint64(buf[:8], uint64(r.Position))
+			binary.BigEndian.PutUint64(buf[8:], uint64(r.Seq))
+			h.Write(buf[:])
+			h.Write([]byte(g.Table.Type))
+			n++
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	ctx = clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{"insert_deduplication_token": hex.EncodeToString(h.Sum(nil))}))
+	batch, err := s.conn.PrepareBatch(ctx, q)
+	if err != nil {
+		return fmt.Errorf("clickhouse: %w", err)
+	}
+	for _, g := range groups {
+		index := map[string]int{}
+		for i, c := range g.Table.Columns {
+			index[columnName(g.Table.Type, c.Name)] = i
+		}
+		for _, r := range g.Rows {
+			if r.Position != 0 && r.Position <= applied {
+				continue
+			}
+			id, err := idText(r.ID)
+			if err != nil {
+				return err
+			}
+			vals := []any{g.Table.Type, r.Event, r.At.UTC(), uint64(r.Position), uint32(r.Seq), id}
+			for _, name := range names {
+				i, ok := index[name]
+				var x port.Scalar
+				var c port.AnalyticsColumn
+				if ok {
+					c = g.Table.Columns[i]
+					if i < len(r.Values) {
+						x = r.Values[i]
+					}
+				}
+				vals = append(vals, chValue(c, ok, x))
+			}
+			if err := batch.Append(vals...); err != nil {
+				return fmt.Errorf("clickhouse: %w", err)
+			}
+		}
+	}
+	return batch.Send()
+}
+
+// idText is an identifier's text: a uuid's canonical form, a number's digits.
+func idText(x port.Scalar) (string, error) {
+	switch v := x.(type) {
+	case [16]byte:
+		return uuid.UUID(v).String(), nil
+	case int64:
+		return strconv.FormatInt(v, 10), nil
+	case string:
+		return v, nil
+	}
+	return "", fmt.Errorf("clickhouse: an identifier %T", x)
+}
+
+// chValue is a column's value as the driver appends it: a pointer for a
+// nullable column (nil — none), a slice for a list.
+func chValue(c port.AnalyticsColumn, ok bool, x port.Scalar) any {
+	if c.List {
+		items, _ := x.([]port.Scalar)
+		switch c.Kind {
+		case port.AInt, port.ADuration, port.ATime:
+			out := []int64{}
+			for _, v := range items {
+				n, _ := v.(int64)
+				out = append(out, n)
+			}
+			return out
+		case port.AFloat:
+			out := []float64{}
+			for _, v := range items {
+				n, _ := v.(float64)
+				out = append(out, n)
+			}
+			return out
+		case port.ADecimal:
+			out := []decimal.Decimal{}
+			for _, v := range items {
+				s, _ := v.(string)
+				d, _ := decimal.NewFromString(s)
+				out = append(out, d)
+			}
+			return out
+		case port.AUUID:
+			out := []uuid.UUID{}
+			for _, v := range items {
+				u, _ := v.([16]byte)
+				out = append(out, uuid.UUID(u))
+			}
+			return out
+		case port.ADate, port.ATimestamp:
+			out := []time.Time{}
+			for _, v := range items {
+				t, _ := v.(time.Time)
+				out = append(out, t.UTC())
+			}
+			return out
+		case port.ABool:
+			out := []bool{}
+			for _, v := range items {
+				b, _ := v.(bool)
+				out = append(out, b)
+			}
+			return out
+		}
+		out := []string{}
+		for _, v := range items {
+			s, _ := v.(string)
+			out = append(out, s)
+		}
+		return out
+	}
+	if !ok || x == nil {
+		return nil
+	}
+	switch v := x.(type) {
+	case int64:
+		return &v
+	case float64:
+		return &v
+	case bool:
+		return &v
+	case time.Time:
+		t := v.UTC()
+		return &t
+	case [16]byte:
+		u := uuid.UUID(v)
+		return &u
+	case string:
+		if c.Kind == port.ADecimal {
+			d, err := decimal.NewFromString(v)
+			if err != nil {
+				return nil
+			}
+			return &d
+		}
+		return &v
+	}
+	return nil
+}
+
+// AnalyticsApplied is the position a tenant's rows were written up to.
+func (s *Store) AnalyticsApplied(ctx context.Context, tenant port.Tenant) (port.Position, error) {
+	var pos uint64
+	err := s.conn.QueryRow(ctx, "SELECT max(pos) FROM "+ident(database(tenant))+".applied").Scan(&pos)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNKNOWN_DATABASE") || strings.Contains(err.Error(), "UNKNOWN_TABLE") {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("clickhouse: %w", err)
+	}
+	return port.Position(pos), nil
+}
+
+// ReplaceAnalytics drops a tenant's rows of the layout's types and writes
+// them anew.
+func (s *Store) ReplaceAnalytics(ctx context.Context, tenant port.Tenant, l *port.AnalyticsLayout, rows []port.AnalyticsRows, upto port.Position) error {
+	if err := s.EnsureAnalytics(ctx, l, []port.Tenant{tenant}); err != nil {
+		return err
+	}
+	var types []string
+	for _, t := range l.Tables {
+		types = append(types, lit(t.Type))
+	}
+	if len(types) > 0 {
+		if err := s.conn.Exec(ctx, "DELETE FROM "+rowsTable(tenant)+" WHERE type IN ("+strings.Join(types, ", ")+")"); err != nil {
+			return fmt.Errorf("clickhouse: %w", err)
+		}
+	}
+	if err := s.conn.Exec(ctx, "TRUNCATE TABLE "+ident(database(tenant))+".applied"); err != nil {
+		return fmt.Errorf("clickhouse: %w", err)
+	}
+	if err := s.insert(ctx, tenant, rows, 0); err != nil {
+		return err
+	}
+	return s.conn.Exec(ctx, "INSERT INTO "+ident(database(tenant))+".applied (k, pos) VALUES (0, ?)", uint64(upto))
+}
+
+// lit is a string literal.
+func lit(s string) string {
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(s) + "'"
+}
+
+// Aggregate runs an aggregate search computed by ClickHouse.
+func (s *Store) Aggregate(ctx context.Context, tenant port.Tenant, q *port.AggQuery) (*port.AggResult, error) {
+	b := &aggSQL{q: q}
+	sql, err := b.build(tenant)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.conn.Query(ctx, sql)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNKNOWN_DATABASE") {
+			return nil, fmt.Errorf("clickhouse: tenant %s has no analytics yet: %w", tenant, err)
+		}
+		return nil, fmt.Errorf("clickhouse: %w", err)
+	}
+	defer rows.Close()
+	kinds := append([]port.AnalyticsKind(nil), q.KeyKinds...)
+	for _, f := range q.Aggs {
+		kinds = append(kinds, aggKind(f))
+	}
+	types := rows.ColumnTypes()
+	res := &port.AggResult{}
+	for rows.Next() {
+		dst := make([]any, len(types))
+		for i, t := range types {
+			dst[i] = reflect.New(t.ScanType()).Interface()
+		}
+		if err := rows.Scan(dst...); err != nil {
+			return nil, fmt.Errorf("clickhouse: %w", err)
+		}
+		g := make([]port.Scalar, len(kinds))
+		for i := range kinds {
+			if g[i], err = scalarOf(kinds[i], reflect.ValueOf(dst[i]).Elem().Interface()); err != nil {
+				return nil, fmt.Errorf("clickhouse: value %d: %w", i, err)
+			}
+		}
+		res.Groups = append(res.Groups, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if q.Page && len(res.Groups) > q.Size {
+		res.Groups = res.Groups[:q.Size]
+		res.Next = "o:" + strconv.Itoa(b.offset+q.Size)
+	}
+	return res, nil
+}
+
+func aggKind(f port.AggFn) port.AnalyticsKind {
+	switch f.Func {
+	case port.AggCount, port.AggCountDistinct:
+		return port.AInt
+	case port.AggAvg:
+		if f.Kind == port.ADecimal || f.Kind == port.ADuration {
+			return f.Kind
+		}
+		return port.AFloat
+	}
+	return f.Kind
+}
+
+// scalarOf is a value the driver read as a scalar of its kind.
+func scalarOf(k port.AnalyticsKind, v any) (port.Scalar, error) {
+	rv := reflect.ValueOf(v)
+	for rv.IsValid() && rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return nil, nil
+		}
+		rv = rv.Elem()
+	}
+	if !rv.IsValid() {
+		return nil, nil
+	}
+	v = rv.Interface()
+	switch k {
+	case port.AInt, port.ADuration, port.ATime:
+		switch n := v.(type) {
+		case int64:
+			return n, nil
+		case uint64:
+			return int64(n), nil
+		case int32:
+			return int64(n), nil
+		case uint32:
+			return int64(n), nil
+		case uint8:
+			return int64(n), nil
+		case float64:
+			return int64(n), nil
+		case decimal.Decimal:
+			return n.IntPart(), nil
+		}
+	case port.AFloat:
+		switch n := v.(type) {
+		case float64:
+			return n, nil
+		case decimal.Decimal:
+			f, _ := n.Float64()
+			return f, nil
+		case int64:
+			return float64(n), nil
+		case uint64:
+			return float64(n), nil
+		}
+	case port.ADecimal:
+		switch n := v.(type) {
+		case decimal.Decimal:
+			return n.StringFixed(18), nil
+		case int64:
+			return strconv.FormatInt(n, 10), nil
+		case float64:
+			return strconv.FormatFloat(n, 'f', -1, 64), nil
+		}
+	case port.AString, port.AEnum:
+		if s, ok := v.(string); ok {
+			return s, nil
+		}
+	case port.ABool:
+		if b, ok := v.(bool); ok {
+			return b, nil
+		}
+	case port.AUUID:
+		switch u := v.(type) {
+		case uuid.UUID:
+			return [16]byte(u), nil
+		case string:
+			p, err := uuid.Parse(u)
+			return [16]byte(p), err
+		}
+	case port.ADate, port.ATimestamp:
+		if t, ok := v.(time.Time); ok {
+			return t.UTC(), nil
+		}
+	}
+	return nil, fmt.Errorf("a %T for kind %d", v, k)
+}
+
+// aggSQL builds an aggregate search's statement, its values inlined as
+// literals (a zone of a bucket must be a constant).
+type aggSQL struct {
+	q      *port.AggQuery
+	offset int
+	n      int
+}
+
+func (b *aggSQL) build(tenant port.Tenant) (string, error) {
+	q := b.q
+	var sel, group []string
+	for i, k := range q.Keys {
+		x, err := b.expr(k)
+		if err != nil {
+			return "", err
+		}
+		sel = append(sel, x+" AS k"+strconv.Itoa(i))
+		group = append(group, "k"+strconv.Itoa(i))
+	}
+	for i, f := range q.Aggs {
+		x, err := b.agg(f)
+		if err != nil {
+			return "", err
+		}
+		sel = append(sel, x+" AS a"+strconv.Itoa(i))
+	}
+	if len(sel) == 0 {
+		sel = append(sel, "1")
+	}
+	where := []string{"type = " + lit(q.Table.Type)}
+	if q.Event != "" {
+		where = append(where, "event = "+lit(q.Event))
+	}
+	if q.Where != nil {
+		x, err := b.expr(q.Where)
+		if err != nil {
+			return "", err
+		}
+		where = append(where, "coalesce("+x+", false)")
+	}
+	sql := "SELECT " + strings.Join(sel, ", ") + " FROM " + rowsTable(tenant) + " WHERE " + strings.Join(where, " AND ")
+	if q.Totals {
+		return sql, nil
+	}
+	if len(group) > 0 {
+		sql += " GROUP BY " + strings.Join(group, ", ")
+	}
+	if q.Having != nil {
+		x, err := b.expr(q.Having)
+		if err != nil {
+			return "", err
+		}
+		sql += " HAVING coalesce(" + x + ", false)"
+	}
+	var order []string
+	for _, k := range q.Sort {
+		c := "k" + strconv.Itoa(k.Index)
+		if k.Agg {
+			c = "a" + strconv.Itoa(k.Index)
+		}
+		if k.Desc {
+			order = append(order, c+" DESC NULLS FIRST")
+		} else {
+			order = append(order, c+" ASC NULLS LAST")
+		}
+	}
+	for i := range q.Keys {
+		order = append(order, "k"+strconv.Itoa(i)+" ASC NULLS LAST")
+	}
+	if len(order) > 0 {
+		sql += " ORDER BY " + strings.Join(order, ", ")
+	}
+	switch {
+	case q.Page:
+		if q.Cursor != "" {
+			n, err := strconv.Atoi(strings.TrimPrefix(q.Cursor, "o:"))
+			if err != nil || n < 0 {
+				return "", errors.New("clickhouse: an invalid cursor")
+			}
+			b.offset = n
+		}
+		sql += " LIMIT " + strconv.Itoa(q.Size+1) + " OFFSET " + strconv.Itoa(b.offset)
+	case q.Limit > 0:
+		sql += " LIMIT " + strconv.Itoa(q.Limit)
+	default:
+		sql += " LIMIT 101"
+	}
+	return sql, nil
+}
+
+func (b *aggSQL) agg(f port.AggFn) (string, error) {
+	cond := "true"
+	if f.If != nil {
+		x, err := b.expr(f.If)
+		if err != nil {
+			return "", err
+		}
+		cond = "coalesce(" + x + ", false)"
+	}
+	if f.Func == port.AggCount {
+		return "countIf(" + cond + ")", nil
+	}
+	x, err := b.expr(f.Arg)
+	if err != nil {
+		return "", err
+	}
+	present := "(" + cond + " AND " + x + " IS NOT NULL)"
+	switch f.Func {
+	case port.AggSum:
+		return "coalesce(sumIf(" + x + ", " + cond + "), 0)", nil
+	case port.AggAvg:
+		switch f.Kind {
+		case port.ADecimal:
+			return "if(countIf(" + present + ") = 0, NULL, sumIf(" + x + ", " + cond + ") / countIf(" + present + "))", nil
+		case port.ADuration:
+			return "if(countIf(" + present + ") = 0, NULL, intDiv(sumIf(" + x + ", " + cond + "), countIf(" + present + ")))", nil
+		}
+		return "if(countIf(" + present + ") = 0, NULL, avgIf(toFloat64(" + x + "), " + present + "))", nil
+	case port.AggMin:
+		return "if(countIf(" + present + ") = 0, NULL, minIf(" + x + ", " + present + "))", nil
+	case port.AggMax:
+		return "if(countIf(" + present + ") = 0, NULL, maxIf(" + x + ", " + present + "))", nil
+	case port.AggCountDistinct:
+		return "uniqExactIf(" + x + ", " + present + ")", nil
+	case port.AggQuantile:
+		// percentile_disc: the first value whose cumulative share reaches q.
+		b.n++
+		arr := "_q" + strconv.Itoa(b.n)
+		return "if(length(arraySort(groupArrayIf(" + x + ", " + present + ")) AS " + arr + ") = 0, NULL, arrayElement(" + arr +
+			", toUInt64(greatest(1, ceil(" + strconv.FormatFloat(f.Q, 'g', -1, 64) + " * length(" + arr + "))))))", nil
+	}
+	return "", fmt.Errorf("clickhouse: aggregate %d", f.Func)
+}
+
+var binary_ = map[port.AggOp]string{
+	port.AggAdd: "+", port.AggSub: "-", port.AggMul: "*", port.AggEq: "=", port.AggNe: "!=",
+	port.AggLt: "<", port.AggLe: "<=", port.AggGt: ">", port.AggGe: ">=", port.AggAnd: "AND", port.AggOr: "OR",
+}
+
+func (b *aggSQL) expr(e *port.AggExpr) (string, error) {
+	switch e.Op {
+	case port.AggColumn:
+		switch e.Column {
+		case "id":
+			return "id", nil
+		case "event":
+			return "event", nil
+		case "committedAt":
+			return "at", nil
+		}
+		if b.q.Table.Column(e.Column) == nil {
+			return "NULL", nil
+		}
+		return ident(columnName(b.q.Table.Type, e.Column)), nil
+	case port.AggValue:
+		if e.Values != nil {
+			var items []string
+			for _, v := range e.Values {
+				l, err := literal(e.Kind, v)
+				if err != nil {
+					return "", err
+				}
+				items = append(items, l)
+			}
+			if len(items) == 0 {
+				return "[]", nil
+			}
+			return "[" + strings.Join(items, ", ") + "]", nil
+		}
+		return literal(e.Kind, e.Value)
+	case port.AggKey:
+		return "k" + strconv.Itoa(e.Index), nil
+	case port.AggAgg:
+		return "a" + strconv.Itoa(e.Index), nil
+	}
+	args := make([]string, len(e.Args))
+	for i, a := range e.Args {
+		x, err := b.expr(a)
+		if err != nil {
+			return "", err
+		}
+		args[i] = x
+	}
+	switch e.Op {
+	case port.AggNot:
+		return "(NOT " + args[0] + ")", nil
+	case port.AggNeg:
+		return "(-" + args[0] + ")", nil
+	case port.AggIsNone:
+		return "(" + args[0] + " IS NULL)", nil
+	case port.AggString:
+		return "toString(" + args[0] + ")", nil
+	case port.AggCoalesce:
+		return "coalesce(" + args[0] + ", " + args[1] + ")", nil
+	case port.AggIn:
+		return "has(" + args[1] + ", " + args[0] + ")", nil
+	case port.AggDiv:
+		return "if(" + args[1] + " = 0, NULL, " + args[0] + " / " + args[1] + ")", nil
+	case port.AggDateIn:
+		return "toDate32(" + args[0] + ", " + args[1] + ")", nil
+	case port.AggHourIn:
+		return "toInt64(toHour(" + args[0] + ", " + args[1] + "))", nil
+	case port.AggWeekIn:
+		return "toDate32(toMonday(" + args[0] + ", " + args[1] + "))", nil
+	case port.AggMonthIn:
+		return "toDate32(toStartOfMonth(" + args[0] + ", " + args[1] + "))", nil
+	}
+	if op, ok := binary_[e.Op]; ok {
+		return "(" + args[0] + " " + op + " " + args[1] + ")", nil
+	}
+	return "", fmt.Errorf("clickhouse: operation %d", e.Op)
+}
+
+// literal is a value as a ClickHouse literal of its kind.
+func literal(k port.AnalyticsKind, v port.Scalar) (string, error) {
+	if v == nil {
+		return "NULL", nil
+	}
+	switch x := v.(type) {
+	case int64:
+		return "toInt64(" + strconv.FormatInt(x, 10) + ")", nil
+	case float64:
+		return "toFloat64(" + strconv.FormatFloat(x, 'g', -1, 64) + ")", nil
+	case bool:
+		return strconv.FormatBool(x), nil
+	case [16]byte:
+		// Its text: it compares with the id column (a String) and with a
+		// UUID column alike.
+		return lit(uuid.UUID(x).String()), nil
+	case time.Time:
+		if k == port.ADate {
+			return "toDate32(" + lit(x.UTC().Format(time.DateOnly)) + ")", nil
+		}
+		return "toDateTime64(" + lit(x.UTC().Format("2006-01-02 15:04:05.000000")) + ", 6, 'UTC')", nil
+	case string:
+		if k == port.ADecimal {
+			if _, err := decimal.NewFromString(x); err != nil {
+				return "", fmt.Errorf("clickhouse: a decimal %q", x)
+			}
+			return "toDecimal128(" + lit(x) + ", 18)", nil
+		}
+		return lit(x), nil
+	}
+	return "", fmt.Errorf("clickhouse: a value %T of kind %d", v, k)
+}
+
+// DropTenant drops a tenant's database (an ephemeral test tenant).
+func (s *Store) DropTenant(ctx context.Context, tenant port.Tenant) error {
+	if err := s.conn.Exec(ctx, "DROP DATABASE IF EXISTS "+ident(database(tenant))); err != nil {
+		return fmt.Errorf("clickhouse: %w", err)
+	}
+	return nil
+}
