@@ -570,6 +570,7 @@ func (b *aggSQL) build(tenant port.Tenant) (string, error) {
 		sql += " LIMIT " + strconv.Itoa(q.Size+1) + " OFFSET " + strconv.Itoa(b.offset)
 	case q.Limit > 0:
 		sql += " LIMIT " + strconv.Itoa(q.Limit)
+	case q.Stream:
 	default:
 		sql += " LIMIT 101"
 	}
@@ -738,4 +739,43 @@ func (s *Store) DropTenant(ctx context.Context, tenant port.Tenant) error {
 		return fmt.Errorf("clickhouse: %w", err)
 	}
 	return nil
+}
+
+// AggregateStream runs a stream's search: the groups as ClickHouse sends
+// its blocks, each passed on before the next is read.
+func (s *Store) AggregateStream(ctx context.Context, tenant port.Tenant, q *port.AggQuery, fn func(group []port.Scalar) error) error {
+	b := &aggSQL{q: q}
+	sql, err := b.build(tenant)
+	if err != nil {
+		return err
+	}
+	rows, err := s.conn.Query(ctx, sql)
+	if err != nil {
+		return fmt.Errorf("clickhouse: %w", err)
+	}
+	defer rows.Close()
+	kinds := append([]port.AnalyticsKind(nil), q.KeyKinds...)
+	for _, f := range q.Aggs {
+		kinds = append(kinds, aggKind(f))
+	}
+	types := rows.ColumnTypes()
+	dst := make([]any, len(types))
+	for i, t := range types {
+		dst[i] = reflect.New(t.ScanType()).Interface()
+	}
+	g := make([]port.Scalar, len(kinds))
+	for rows.Next() {
+		if err := rows.Scan(dst...); err != nil {
+			return fmt.Errorf("clickhouse: %w", err)
+		}
+		for i := range kinds {
+			if g[i], err = scalarOf(kinds[i], reflect.ValueOf(dst[i]).Elem().Interface()); err != nil {
+				return fmt.Errorf("clickhouse: value %d: %w", i, err)
+			}
+		}
+		if err := fn(g); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
