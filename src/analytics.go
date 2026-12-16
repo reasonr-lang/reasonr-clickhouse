@@ -42,6 +42,43 @@ func ident(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`
 
 func rowsTable(t port.Tenant) string { return ident(database(t)) + ".rows" }
 
+// scopeTable keeps a type's entities' current scope fields.
+func scopeTable(t port.Tenant, typ string) string { return ident(database(t)) + "." + ident("scope_"+typ) }
+
+// insertScopes writes the entities' scope fields; ReplacingMergeTree keeps
+// each id's latest version (read with FINAL).
+func (s *Store) insertScopes(ctx context.Context, sr port.ScopeRows) error {
+	if len(sr.Rows) == 0 {
+		return nil
+	}
+	q := "INSERT INTO " + scopeTable(sr.Tenant, sr.Table.Type) + " (id, version"
+	for _, c := range sr.Table.Scope {
+		q += ", " + ident("@"+c.Name)
+	}
+	batch, err := s.conn.PrepareBatch(ctx, q+")")
+	if err != nil {
+		return fmt.Errorf("clickhouse: %w", err)
+	}
+	for _, r := range sr.Rows {
+		id, err := idText(r.ID)
+		if err != nil {
+			return err
+		}
+		vals := []any{id, uint64(r.Version)}
+		for i, c := range sr.Table.Scope {
+			var x port.Scalar
+			if i < len(r.Values) {
+				x = r.Values[i]
+			}
+			vals = append(vals, chValue(c, true, x))
+		}
+		if err := batch.Append(vals...); err != nil {
+			return fmt.Errorf("clickhouse: %w", err)
+		}
+	}
+	return batch.Send()
+}
+
 // columnName is a type's field's column in the wide table.
 func columnName(typ, field string) string { return typ + "." + field }
 
@@ -94,6 +131,14 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 			for _, c := range t.Columns {
 				stmts = append(stmts, "ALTER TABLE "+rowsTable(tenant)+" ADD COLUMN IF NOT EXISTS "+ident(columnName(t.Type, c.Name))+" "+columnType(c))
 			}
+			if len(t.Scope) > 0 {
+				// The entities' current scope fields, the latest version kept.
+				stmts = append(stmts, "CREATE TABLE IF NOT EXISTS "+scopeTable(tenant, t.Type)+
+					" (id String, version UInt64) ENGINE = ReplacingMergeTree(version) ORDER BY id")
+				for _, c := range t.Scope {
+					stmts = append(stmts, "ALTER TABLE "+scopeTable(tenant, t.Type)+" ADD COLUMN IF NOT EXISTS "+ident("@"+c.Name)+" "+columnType(c))
+				}
+			}
 		}
 		for _, q := range stmts {
 			if err := s.conn.Exec(ctx, q); err != nil {
@@ -122,6 +167,11 @@ func (s *Store) AppendAnalytics(ctx context.Context, b *port.AnalyticsBatch) err
 			return err
 		}
 		if err := s.insert(ctx, tenant, byTenant[tenant], applied); err != nil {
+			return err
+		}
+	}
+	for _, sr := range b.Scopes {
+		if err := s.insertScopes(ctx, sr); err != nil {
 			return err
 		}
 	}
@@ -323,7 +373,7 @@ func (s *Store) AnalyticsApplied(ctx context.Context, tenant port.Tenant) (port.
 
 // ReplaceAnalytics drops a tenant's rows of the layout's types and writes
 // them anew.
-func (s *Store) ReplaceAnalytics(ctx context.Context, tenant port.Tenant, l *port.AnalyticsLayout, rows []port.AnalyticsRows, upto port.Position) error {
+func (s *Store) ReplaceAnalytics(ctx context.Context, tenant port.Tenant, l *port.AnalyticsLayout, rows []port.AnalyticsRows, scopes []port.ScopeRows, upto port.Position) error {
 	if err := s.EnsureAnalytics(ctx, l, []port.Tenant{tenant}); err != nil {
 		return err
 	}
@@ -341,6 +391,18 @@ func (s *Store) ReplaceAnalytics(ctx context.Context, tenant port.Tenant, l *por
 	}
 	if err := s.insert(ctx, tenant, rows, 0); err != nil {
 		return err
+	}
+	for _, t := range l.Tables {
+		if len(t.Scope) > 0 {
+			if err := s.conn.Exec(ctx, "TRUNCATE TABLE "+scopeTable(tenant, t.Type)); err != nil {
+				return fmt.Errorf("clickhouse: %w", err)
+			}
+		}
+	}
+	for _, sr := range scopes {
+		if err := s.insertScopes(ctx, sr); err != nil {
+			return err
+		}
 	}
 	return s.conn.Exec(ctx, "INSERT INTO "+ident(database(tenant))+".applied (k, pos) VALUES (0, ?)", uint64(upto))
 }
@@ -526,6 +588,14 @@ func (b *aggSQL) build(tenant port.Tenant) (string, error) {
 		}
 		where = append(where, "coalesce("+x+", false)")
 	}
+	if q.Scope != nil {
+		// The caller's scopes over the entities' current fields.
+		x, err := b.expr(q.Scope)
+		if err != nil {
+			return "", err
+		}
+		where = append(where, "id IN (SELECT id FROM "+scopeTable(tenant, q.Table.Type)+" FINAL WHERE coalesce("+x+", false))")
+	}
 	sql := "SELECT " + strings.Join(sel, ", ") + " FROM " + rowsTable(tenant) + " WHERE " + strings.Join(where, " AND ")
 	if q.Totals {
 		return sql, nil
@@ -636,6 +706,12 @@ func (b *aggSQL) expr(e *port.AggExpr) (string, error) {
 			return "event", nil
 		case "committedAt":
 			return "at", nil
+		}
+		if strings.HasPrefix(e.Column, "@") {
+			if b.q.Table.ScopeColumn(e.Column[1:]) == nil {
+				return "", fmt.Errorf("clickhouse: no scope field %s", e.Column[1:])
+			}
+			return ident(e.Column), nil
 		}
 		if b.q.Table.Column(e.Column) == nil {
 			return "NULL", nil
