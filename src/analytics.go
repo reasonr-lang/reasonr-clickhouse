@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -43,7 +44,9 @@ func ident(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`
 func rowsTable(t port.Tenant) string { return ident(database(t)) + ".rows" }
 
 // scopeTable keeps a type's entities' current scope fields.
-func scopeTable(t port.Tenant, typ string) string { return ident(database(t)) + "." + ident("scope_"+typ) }
+func scopeTable(t port.Tenant, typ string) string {
+	return ident(database(t)) + "." + ident("scope_"+typ)
+}
 
 // insertScopes writes the entities' scope fields; ReplacingMergeTree keeps
 // each id's latest version (read with FINAL).
@@ -140,6 +143,9 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 				}
 			}
 		}
+		for _, r := range l.Rollups {
+			stmts = append(stmts, rollupDDL(tenant, &r)...)
+		}
 		for _, q := range stmts {
 			if err := s.conn.Exec(ctx, q); err != nil {
 				return fmt.Errorf("clickhouse: %s: %w", q, err)
@@ -147,6 +153,168 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 		}
 	}
 	return nil
+}
+
+// rollupTable keeps a rollup's groups (AggregatingMergeTree: the parts
+// merge by its keys, adding the sums, keeping the least and the greatest);
+// rollupDistinct a distinct count's values per group.
+func rollupTable(t port.Tenant, name string) string {
+	return ident(database(t)) + "." + ident("R:"+name)
+}
+
+func rollupDistinct(t port.Tenant, name, measure string) string {
+	return ident(database(t)) + "." + ident("R:"+name+":"+measure)
+}
+
+func rollupKeys(r *port.RollupTable) []string {
+	var out []string
+	for _, k := range r.Keys {
+		out = append(out, ident(k.Name))
+	}
+	return out
+}
+
+func rollupDDL(tenant port.Tenant, r *port.RollupTable) []string {
+	var cols []string
+	for _, k := range r.Keys {
+		cols = append(cols, ident(k.Name)+" "+nullable(k.Kind))
+	}
+	keys := strings.Join(rollupKeys(r), ", ")
+	main := cols
+	var stmts []string
+	for _, m := range r.Measures {
+		switch m.Func {
+		case port.AggCountDistinct:
+			stmts = append(stmts, "CREATE TABLE IF NOT EXISTS "+rollupDistinct(tenant, r.Name, m.Name)+" ("+strings.Join(cols, ", ")+", v "+nullable(m.Kind)+
+				") ENGINE = ReplacingMergeTree ORDER BY ("+keys+", v) SETTINGS allow_nullable_key = 1")
+		case port.AggCount:
+			main = append(main, ident(m.Name)+" SimpleAggregateFunction(sum, Int64)")
+		case port.AggSum:
+			main = append(main, ident(m.Name)+" SimpleAggregateFunction(sum, "+kindType(m.Kind)+")")
+		case port.AggMin:
+			main = append(main, ident(m.Name)+" SimpleAggregateFunction(min, "+nullable(m.Kind)+")")
+		case port.AggMax:
+			main = append(main, ident(m.Name)+" SimpleAggregateFunction(max, "+nullable(m.Kind)+")")
+		}
+	}
+	return append([]string{"CREATE TABLE IF NOT EXISTS " + rollupTable(tenant, r.Name) + " (" + strings.Join(main, ", ") +
+		") ENGINE = AggregatingMergeTree ORDER BY (" + keys + ") SETTINGS allow_nullable_key = 1"}, stmts...)
+}
+
+// nullable is a kind's nullable type (LowCardinality outside for an enum).
+func nullable(k port.AnalyticsKind) string {
+	if k == port.AEnum {
+		return "LowCardinality(Nullable(String))"
+	}
+	return "Nullable(" + kindType(k) + ")"
+}
+
+// insertRollup adds a batch's deltas to a rollup: the groups as rows, the
+// table merging them; a distinct count's values as rows of its table. A
+// repeated batch is the same block: its token deduplicates it.
+func (s *Store) insertRollup(ctx context.Context, d port.RollupDeltas, token string) error {
+	r := d.Rollup
+	nk := len(r.Keys)
+	cols := rollupKeys(r)
+	var measures []int
+	for i, m := range r.Measures {
+		if m.Func != port.AggCountDistinct {
+			cols = append(cols, ident(m.Name))
+			measures = append(measures, i)
+		}
+	}
+	keyCol := func(i int, x port.Scalar) any { return chValue(port.AnalyticsColumn{Kind: r.Keys[i].Kind}, true, x) }
+	if len(d.Groups) > 0 {
+		bctx := clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{"insert_deduplication_token": token + ":" + r.Name}))
+		batch, err := s.conn.PrepareBatch(bctx, "INSERT INTO "+rollupTable(d.Tenant, r.Name)+" ("+strings.Join(cols, ", ")+")")
+		if err != nil {
+			return fmt.Errorf("clickhouse: %w", err)
+		}
+		for _, g := range d.Groups {
+			var vals []any
+			for i := range r.Keys {
+				vals = append(vals, keyCol(i, g[i]))
+			}
+			for _, i := range measures {
+				m := r.Measures[i]
+				x := g[nk+i]
+				switch {
+				case m.Func == port.AggCount || m.Func == port.AggSum && x == nil:
+					if x == nil {
+						x = int64(0)
+						if m.Kind == port.ADecimal {
+							x = "0"
+						}
+					}
+					vals = append(vals, plain(m.Kind, m.Func, x))
+				case m.Func == port.AggSum:
+					vals = append(vals, plain(m.Kind, m.Func, x))
+				default:
+					vals = append(vals, chValue(port.AnalyticsColumn{Kind: m.Kind}, true, x))
+				}
+			}
+			if err := batch.Append(vals...); err != nil {
+				return fmt.Errorf("clickhouse: %w", err)
+			}
+		}
+		if err := batch.Send(); err != nil {
+			return fmt.Errorf("clickhouse: %w", err)
+		}
+	}
+	for i, m := range r.Measures {
+		if m.Func != port.AggCountDistinct {
+			continue
+		}
+		bctx := clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{"insert_deduplication_token": token + ":" + r.Name + ":" + m.Name}))
+		batch, err := s.conn.PrepareBatch(bctx, "INSERT INTO "+rollupDistinct(d.Tenant, r.Name, m.Name)+" ("+strings.Join(rollupKeys(r), ", ")+", v)")
+		if err != nil {
+			return fmt.Errorf("clickhouse: %w", err)
+		}
+		n := 0
+		for _, g := range d.Groups {
+			values, _ := g[nk+i].([]port.Scalar)
+			for _, v := range values {
+				var vals []any
+				for k := range r.Keys {
+					vals = append(vals, keyCol(k, g[k]))
+				}
+				vals = append(vals, chValue(port.AnalyticsColumn{Kind: m.Kind}, true, v))
+				if err := batch.Append(vals...); err != nil {
+					return fmt.Errorf("clickhouse: %w", err)
+				}
+				n++
+			}
+		}
+		if n == 0 {
+			_ = batch.Abort()
+			continue
+		}
+		if err := batch.Send(); err != nil {
+			return fmt.Errorf("clickhouse: %w", err)
+		}
+	}
+	return nil
+}
+
+// plain is a sum's or a count's value, not nullable.
+func plain(k port.AnalyticsKind, f port.AggFunc, x port.Scalar) any {
+	if f == port.AggCount {
+		n, _ := x.(int64)
+		return n
+	}
+	switch v := x.(type) {
+	case int64:
+		if k == port.ADecimal {
+			return decimal.NewFromInt(v)
+		}
+		return v
+	case float64:
+		return v
+	case string:
+		d, _ := decimal.NewFromString(v)
+		return d
+	}
+	return x
 }
 
 // AppendAnalytics inserts a batch: a block per tenant, deduplicated by a
@@ -173,6 +341,14 @@ func (s *Store) AppendAnalytics(ctx context.Context, b *port.AnalyticsBatch) err
 	for _, sr := range b.Scopes {
 		if err := s.insertScopes(ctx, sr); err != nil {
 			return err
+		}
+	}
+	if len(b.Rollups) > 0 {
+		token := batchToken(b)
+		for _, d := range b.Rollups {
+			if err := s.insertRollup(ctx, d, token); err != nil {
+				return err
+			}
 		}
 	}
 	for tenant, pos := range b.Applied {
@@ -373,7 +549,7 @@ func (s *Store) AnalyticsApplied(ctx context.Context, tenant port.Tenant) (port.
 
 // ReplaceAnalytics drops a tenant's rows of the layout's types and writes
 // them anew.
-func (s *Store) ReplaceAnalytics(ctx context.Context, tenant port.Tenant, l *port.AnalyticsLayout, rows []port.AnalyticsRows, scopes []port.ScopeRows, upto port.Position) error {
+func (s *Store) ReplaceAnalytics(ctx context.Context, tenant port.Tenant, l *port.AnalyticsLayout, rows []port.AnalyticsRows, scopes []port.ScopeRows, rollups []port.RollupDeltas, upto port.Position) error {
 	if err := s.EnsureAnalytics(ctx, l, []port.Tenant{tenant}); err != nil {
 		return err
 	}
@@ -401,6 +577,23 @@ func (s *Store) ReplaceAnalytics(ctx context.Context, tenant port.Tenant, l *por
 	}
 	for _, sr := range scopes {
 		if err := s.insertScopes(ctx, sr); err != nil {
+			return err
+		}
+	}
+	for _, r := range l.Rollups {
+		if err := s.conn.Exec(ctx, "TRUNCATE TABLE "+rollupTable(tenant, r.Name)); err != nil {
+			return fmt.Errorf("clickhouse: %w", err)
+		}
+		for _, m := range r.Measures {
+			if m.Func == port.AggCountDistinct {
+				if err := s.conn.Exec(ctx, "TRUNCATE TABLE "+rollupDistinct(tenant, r.Name, m.Name)); err != nil {
+					return fmt.Errorf("clickhouse: %w", err)
+				}
+			}
+		}
+	}
+	for _, d := range rollups {
+		if err := s.insertRollup(ctx, d, "rebuild:"+strconv.FormatUint(uint64(upto), 10)+":"+strconv.FormatInt(time.Now().UnixNano(), 10)); err != nil {
 			return err
 		}
 	}
@@ -557,6 +750,9 @@ type aggSQL struct {
 }
 
 func (b *aggSQL) build(tenant port.Tenant) (string, error) {
+	if b.q.Rollup != nil {
+		return b.rollup(tenant)
+	}
 	q := b.q
 	var sel, group []string
 	for i, k := range q.Keys {
@@ -699,6 +895,12 @@ var binary_ = map[port.AggOp]string{
 func (b *aggSQL) expr(e *port.AggExpr) (string, error) {
 	switch e.Op {
 	case port.AggColumn:
+		if b.q.Rollup != nil {
+			if _, _, ok := b.q.Rollup.Column(e.Column); !ok {
+				return "", fmt.Errorf("clickhouse: rollup %s has no column %s", b.q.Rollup.Name, e.Column)
+			}
+			return ident(e.Column), nil
+		}
 		switch e.Column {
 		case "id":
 			return "id", nil
@@ -878,4 +1080,151 @@ func (s *Store) EnsureBIUser(ctx context.Context, tenant port.Tenant, password s
 		}
 	}
 	return user, nil
+}
+
+// batchToken identifies a batch's rollup deltas: the same batch again,
+// the same token.
+func batchToken(b *port.AnalyticsBatch) string {
+	h := sha256.New()
+	tenants := make([]string, 0, len(b.Applied))
+	for t := range b.Applied {
+		tenants = append(tenants, string(t))
+	}
+	sort.Strings(tenants)
+	for _, t := range tenants {
+		fmt.Fprintf(h, "%s:%d;", t, b.Applied[port.Tenant(t)])
+	}
+	for _, d := range b.Rollups {
+		fmt.Fprintf(h, "%s:%v;", d.Rollup.Name, d.Groups)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// rollup is a read of a rollup (A7): its groups re-grouped, each distinct
+// count from its values, joined by the keys; then filtered, ordered and
+// paged as any search's groups.
+func (b *aggSQL) rollup(tenant port.Tenant) (string, error) {
+	q, r := b.q, b.q.Rollup
+	var keys, on []string
+	for i, k := range q.Keys {
+		x, err := b.expr(k)
+		if err != nil {
+			return "", err
+		}
+		keys = append(keys, x+" AS k"+strconv.Itoa(i))
+		on = append(on, "isNotDistinctFrom(m.k"+strconv.Itoa(i)+", %[1]s.k"+strconv.Itoa(i)+")")
+	}
+	where := ""
+	if q.Where != nil {
+		x, err := b.expr(q.Where)
+		if err != nil {
+			return "", err
+		}
+		where = " WHERE coalesce(" + x + ", false)"
+	}
+	group := ""
+	var gk []string
+	for i := range keys {
+		gk = append(gk, "k"+strconv.Itoa(i))
+	}
+	if len(gk) > 0 {
+		group = " GROUP BY " + strings.Join(gk, ", ")
+	}
+	sel := append([]string(nil), keys...)
+	var outer []string
+	for _, k := range gk {
+		outer = append(outer, "m."+k+" AS "+k)
+	}
+	var joins string
+	for i, f := range q.Aggs {
+		name := "a" + strconv.Itoa(i)
+		if f.Func == port.AggCountDistinct {
+			if f.Arg == nil || f.Arg.Op != port.AggColumn {
+				return "", errors.New("clickhouse: a rollup's distinct count reads its measure")
+			}
+			d := "d" + strconv.Itoa(i)
+			sub := "SELECT " + strings.Join(append(append([]string(nil), keys...), "uniqExact(v) AS c"), ", ") + " FROM " +
+				rollupDistinct(tenant, r.Name, f.Arg.Column) + where + group
+			if len(on) > 0 {
+				joins += " LEFT JOIN (" + sub + ") " + d + " ON " + fmt.Sprintf(strings.Join(on, " AND "), d)
+			} else {
+				joins += " CROSS JOIN (" + sub + ") " + d
+			}
+			outer = append(outer, "toInt64(coalesce("+d+".c, 0)) AS "+name)
+			continue
+		}
+		var x string
+		if f.Func == port.AggCount {
+			x = "count()"
+		} else {
+			arg, err := b.expr(f.Arg)
+			if err != nil {
+				return "", err
+			}
+			switch f.Func {
+			case port.AggSum:
+				x = "sum(" + arg + ")"
+			case port.AggMin:
+				x = "min(" + arg + ")"
+			case port.AggMax:
+				x = "max(" + arg + ")"
+			default:
+				return "", fmt.Errorf("clickhouse: aggregate %d over a rollup", f.Func)
+			}
+		}
+		sel = append(sel, x+" AS "+name)
+		outer = append(outer, "m."+name+" AS "+name)
+	}
+	if len(sel) == 0 {
+		sel = append(sel, "1 AS one")
+	}
+	// FINAL merges the parts' rows of a group: count() counts groups.
+	main := "SELECT " + strings.Join(sel, ", ") + " FROM " + rollupTable(tenant, r.Name) + " FINAL" + where + group
+	sql := "SELECT " + strings.Join(outer, ", ") + " FROM (" + main + ") m" + joins
+	if q.Totals {
+		return sql + " SETTINGS join_use_nulls = 1", nil
+	}
+	sql = "SELECT * FROM (" + sql + ")"
+	if q.Having != nil {
+		x, err := b.expr(q.Having)
+		if err != nil {
+			return "", err
+		}
+		sql += " WHERE coalesce(" + x + ", false)"
+	}
+	var order []string
+	for _, k := range q.Sort {
+		c := "k" + strconv.Itoa(k.Index)
+		if k.Agg {
+			c = "a" + strconv.Itoa(k.Index)
+		}
+		if k.Desc {
+			order = append(order, c+" DESC NULLS FIRST")
+		} else {
+			order = append(order, c+" ASC NULLS LAST")
+		}
+	}
+	for _, k := range gk {
+		order = append(order, k+" ASC NULLS LAST")
+	}
+	if len(order) > 0 {
+		sql += " ORDER BY " + strings.Join(order, ", ")
+	}
+	switch {
+	case q.Page:
+		if q.Cursor != "" {
+			n, err := strconv.Atoi(strings.TrimPrefix(q.Cursor, "o:"))
+			if err != nil || n < 0 {
+				return "", errors.New("clickhouse: an invalid cursor")
+			}
+			b.offset = n
+		}
+		sql += " LIMIT " + strconv.Itoa(q.Size+1) + " OFFSET " + strconv.Itoa(b.offset)
+	case q.Limit > 0:
+		sql += " LIMIT " + strconv.Itoa(q.Limit)
+	case q.Stream:
+	default:
+		sql += " LIMIT 101"
+	}
+	return sql + " SETTINGS join_use_nulls = 1", nil
 }
