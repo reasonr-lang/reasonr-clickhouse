@@ -1038,7 +1038,9 @@ func literal(k port.AnalyticsKind, v port.Scalar) (string, error) {
 
 // DropTenant drops a tenant's database (an ephemeral test tenant).
 func (s *Store) DropTenant(ctx context.Context, tenant port.Tenant) error {
-	if err := s.conn.Exec(ctx, "DROP DATABASE IF EXISTS "+ident(database(tenant))); err != nil {
+	// SYNC: the tables' data goes now, not after the server's delay for an
+	// UNDROP — an ephemeral tenant's run makes many.
+	if err := s.conn.Exec(ctx, "DROP DATABASE IF EXISTS "+ident(database(tenant))+" SYNC"); err != nil {
 		return fmt.Errorf("clickhouse: %w", err)
 	}
 	return nil
