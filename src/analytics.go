@@ -855,3 +855,27 @@ func (s *Store) AggregateStream(ctx context.Context, tenant port.Tenant, q *port
 	}
 	return rows.Err()
 }
+
+var _ port.AnalyticsBI = (*Store)(nil)
+
+// EnsureBIUser gives a tenant's BI a user of its own that reads its
+// database alone (compiler plan 0047, D11).
+func (s *Store) EnsureBIUser(ctx context.Context, tenant port.Tenant, password string) (string, error) {
+	if strings.ContainsAny(password, "'\\") || password == "" {
+		return "", errors.New("clickhouse: a password of letters and digits")
+	}
+	db := database(tenant)
+	user := db + "_bi"
+	stmts := []string{
+		"CREATE DATABASE IF NOT EXISTS " + ident(db),
+		"CREATE USER IF NOT EXISTS " + ident(user) + " IDENTIFIED WITH sha256_password BY '" + password + "'",
+		"ALTER USER " + ident(user) + " IDENTIFIED WITH sha256_password BY '" + password + "'",
+		"GRANT SELECT ON " + ident(db) + ".* TO " + ident(user),
+	}
+	for _, q := range stmts {
+		if err := s.conn.Exec(ctx, q); err != nil {
+			return "", fmt.Errorf("clickhouse: %w", err)
+		}
+	}
+	return user, nil
+}
