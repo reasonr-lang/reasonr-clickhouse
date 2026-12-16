@@ -83,7 +83,12 @@ func (s *Store) insertScopes(ctx context.Context, sr port.ScopeRows) error {
 }
 
 // columnName is a type's field's column in the wide table.
-func columnName(typ, field string) string { return typ + "." + field }
+// columnName is a field's column in the wide table: Booking/Ride/price/amount.
+// No dot: ClickHouse takes dotted array columns for a Nested structure's,
+// whose arrays must be of one length in a row.
+func columnName(typ, field string) string {
+	return strings.ReplaceAll(typ+"/"+field, ".", "/")
+}
 
 func kindType(k port.AnalyticsKind) string {
 	switch k {
@@ -130,17 +135,27 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 			) ENGINE = MergeTree PARTITION BY toYYYYMM(at) ORDER BY (type, event, at, position, seq)`,
 			"CREATE TABLE IF NOT EXISTS " + db + ".applied (k UInt8, pos UInt64) ENGINE = ReplacingMergeTree(pos) ORDER BY k",
 		}
+		// The types' columns in one statement: each ALTER is a change of
+		// the table's metadata, and a new tenant's first rows add many.
+		var adds []string
 		for _, t := range l.Tables {
 			for _, c := range t.Columns {
-				stmts = append(stmts, "ALTER TABLE "+rowsTable(tenant)+" ADD COLUMN IF NOT EXISTS "+ident(columnName(t.Type, c.Name))+" "+columnType(c))
+				adds = append(adds, "ADD COLUMN IF NOT EXISTS "+ident(columnName(t.Type, c.Name))+" "+columnType(c))
 			}
+		}
+		if len(adds) > 0 {
+			stmts = append(stmts, "ALTER TABLE "+rowsTable(tenant)+" "+strings.Join(adds, ", "))
+		}
+		for _, t := range l.Tables {
 			if len(t.Scope) > 0 {
 				// The entities' current scope fields, the latest version kept.
 				stmts = append(stmts, "CREATE TABLE IF NOT EXISTS "+scopeTable(tenant, t.Type)+
 					" (id String, version UInt64) ENGINE = ReplacingMergeTree(version) ORDER BY id")
-				for _, c := range t.Scope {
-					stmts = append(stmts, "ALTER TABLE "+scopeTable(tenant, t.Type)+" ADD COLUMN IF NOT EXISTS "+ident("@"+c.Name)+" "+columnType(c))
+				scope := make([]string, len(t.Scope))
+				for i, c := range t.Scope {
+					scope[i] = "ADD COLUMN IF NOT EXISTS " + ident("@"+c.Name) + " " + columnType(c)
 				}
+				stmts = append(stmts, "ALTER TABLE "+scopeTable(tenant, t.Type)+" "+strings.Join(scope, ", "))
 			}
 		}
 		for _, r := range l.Rollups {
@@ -401,6 +416,14 @@ func (s *Store) insert(ctx context.Context, tenant port.Tenant, groups []port.An
 	if err != nil {
 		return fmt.Errorf("clickhouse: %w", err)
 	}
+	// A column of another type's events is empty in a row: none, or an
+	// empty array (an Array is never NULL).
+	colOf := map[string]port.AnalyticsColumn{}
+	for _, g := range groups {
+		for _, c := range g.Table.Columns {
+			colOf[columnName(g.Table.Type, c.Name)] = c
+		}
+	}
 	for _, g := range groups {
 		index := map[string]int{}
 		for i, c := range g.Table.Columns {
@@ -424,6 +447,8 @@ func (s *Store) insert(ctx context.Context, tenant port.Tenant, groups []port.An
 					if i < len(r.Values) {
 						x = r.Values[i]
 					}
+				} else {
+					c = colOf[name]
 				}
 				vals = append(vals, chValue(c, ok, x))
 			}

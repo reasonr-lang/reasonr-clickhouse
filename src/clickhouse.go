@@ -2,7 +2,9 @@
 // plan 0047): a database per tenant, so a tenant's BI user reaches only its
 // own, and in it one wide table of every event of every type (D1) — the
 // row's own columns, then a column per field of each type's events,
-// <Type>.<field>, empty for the other events. It keeps no entity rows: it
+// <Type>/<field> (the dots of a type's or a value's path as slashes: a
+// dotted array column would be a part of a Nested structure), empty for the
+// other events. It keeps no entity rows: it
 // is the store of analytics: in engine.yaml.
 //
 //	stores:
@@ -45,6 +47,10 @@ func Open(addrs []string, user, password string) (*Store, error) {
 			// failing (§4 of plan 0047).
 			"max_bytes_before_external_group_by": 1 << 30,
 			"max_bytes_before_external_sort":     1 << 30,
+			// A batch is one synchronous block: its deduplication token
+			// makes a repeat a no-op. Asynchronous inserts, on by default
+			// in newer servers, skip the token and wait for a flush.
+			"async_insert": 0,
 		},
 	})
 	if err != nil {
