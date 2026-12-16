@@ -122,6 +122,10 @@ func columnType(c port.AnalyticsColumn) string {
 	return "Nullable(" + kindType(c.Kind) + ")"
 }
 
+// EnsureWhole: the engine gives a tenant's every table at once — they are
+// columns of one wide table, added by one ALTER, not one per type.
+func (s *Store) EnsureWhole() bool { return true }
+
 // EnsureAnalytics creates the tenants' databases, the wide table and the
 // columns a model's release adds (ADD COLUMN: no row is rewritten).
 func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, tenants []port.Tenant) error {
@@ -336,37 +340,83 @@ func plain(k port.AnalyticsKind, f port.AggFunc, x port.Scalar) any {
 // token of its rows' positions (ClickHouse has no transactions — the same
 // block repeated is the same token), then the tenant's position.
 func (s *Store) AppendAnalytics(ctx context.Context, b *port.AnalyticsBatch) error {
-	byTenant := map[port.Tenant][]port.AnalyticsRows{}
-	var order []port.Tenant
-	for _, r := range b.Rows {
-		if _, ok := byTenant[r.Tenant]; !ok {
-			order = append(order, r.Tenant)
-		}
-		byTenant[r.Tenant] = append(byTenant[r.Tenant], r)
+	// A tenant's work: its rows, scope rows and rollup deltas, then its
+	// applied position — in that order, so a repeat finds what is done.
+	type work struct {
+		rows    []port.AnalyticsRows
+		scopes  []port.ScopeRows
+		rollups []port.RollupDeltas
 	}
-	for _, tenant := range order {
+	by := map[port.Tenant]*work{}
+	of := func(t port.Tenant) *work {
+		w := by[t]
+		if w == nil {
+			w = &work{}
+			by[t] = w
+		}
+		return w
+	}
+	for _, r := range b.Rows {
+		of(r.Tenant).rows = append(of(r.Tenant).rows, r)
+	}
+	for _, sr := range b.Scopes {
+		of(sr.Tenant).scopes = append(of(sr.Tenant).scopes, sr)
+	}
+	for _, d := range b.Rollups {
+		of(d.Tenant).rollups = append(of(d.Tenant).rollups, d)
+	}
+	for t := range b.Applied {
+		of(t)
+	}
+	token := ""
+	if len(b.Rollups) > 0 {
+		token = batchToken(b)
+	}
+	// The tenants' databases are apart: their work goes at once, a few at
+	// a time — a batch of many tenants is not their round trips in a row.
+	sem := make(chan struct{}, appendParallel)
+	errs := make(chan error, len(by))
+	for tenant, w := range by {
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem }()
+			errs <- s.appendTenant(ctx, tenant, w.rows, w.scopes, w.rollups, token, b.Applied[tenant])
+		}()
+	}
+	var first error
+	for range by {
+		if err := <-errs; err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// appendParallel is how many tenants' work of a batch goes at once.
+const appendParallel = 8
+
+func (s *Store) appendTenant(ctx context.Context, tenant port.Tenant, rows []port.AnalyticsRows, scopes []port.ScopeRows,
+	rollups []port.RollupDeltas, token string, pos port.Position) error {
+	if len(rows) > 0 {
 		applied, err := s.AnalyticsApplied(ctx, tenant)
 		if err != nil {
 			return err
 		}
-		if err := s.insert(ctx, tenant, byTenant[tenant], applied); err != nil {
+		if err := s.insert(ctx, tenant, rows, applied); err != nil {
 			return err
 		}
 	}
-	for _, sr := range b.Scopes {
+	for _, sr := range scopes {
 		if err := s.insertScopes(ctx, sr); err != nil {
 			return err
 		}
 	}
-	if len(b.Rollups) > 0 {
-		token := batchToken(b)
-		for _, d := range b.Rollups {
-			if err := s.insertRollup(ctx, d, token); err != nil {
-				return err
-			}
+	for _, d := range rollups {
+		if err := s.insertRollup(ctx, d, token); err != nil {
+			return err
 		}
 	}
-	for tenant, pos := range b.Applied {
+	if pos > 0 {
 		if err := s.conn.Exec(ctx, "INSERT INTO "+ident(database(tenant))+".applied (k, pos) VALUES (0, ?)", uint64(pos)); err != nil {
 			return fmt.Errorf("clickhouse: %w", err)
 		}

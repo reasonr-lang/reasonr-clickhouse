@@ -12,6 +12,7 @@
 //	  analytics: { type: clickhouse, addr: "ch:9000", user: reasonr, password_env: CH_PASSWORD }
 //
 // addr_env names the variable that holds the address instead (a deployment's).
+//
 //	analytics: analytics
 package clickhouse
 
