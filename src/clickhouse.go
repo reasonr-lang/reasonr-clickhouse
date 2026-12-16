@@ -10,6 +10,8 @@
 //	stores:
 //	  main:      { type: postgres, dsn: "postgres://app@db/main" }
 //	  analytics: { type: clickhouse, addr: "ch:9000", user: reasonr, password_env: CH_PASSWORD }
+//
+// addr_env names the variable that holds the address instead (a deployment's).
 //	analytics: analytics
 package clickhouse
 
@@ -67,15 +69,20 @@ func (s *Store) Close() error { return s.conn.Close() }
 
 func init() {
 	registry.RegisterStore("clickhouse", func(n *port.Node, _ registry.Deps) (any, error) {
-		if err := n.Only("type", "addr", "user", "password", "password_env"); err != nil {
+		if err := n.Only("type", "addr", "addr_env", "user", "password", "password_env"); err != nil {
 			return nil, err
 		}
 		addr, err := n.String("addr", "")
 		if err != nil {
 			return nil, err
 		}
+		// A deployment gives the address in the environment, as a
+		// PostgreSQL store its dsn_env.
+		if env, _ := n.String("addr_env", ""); addr == "" && env != "" {
+			addr = os.Getenv(env)
+		}
 		if addr == "" {
-			return nil, fmt.Errorf("clickhouse: set addr, host:9000 (several: a,b)")
+			return nil, fmt.Errorf("clickhouse: set addr, host:9000 (several: a,b), or addr_env")
 		}
 		user, err := n.String("user", "default")
 		if err != nil {

@@ -14,4 +14,6 @@ stores:
 analytics: analytics
 ```
 
+`addr` is the native protocol's addresses (`a:9000,b:9000`); `addr_env` names the variable that holds them instead, `password_env` the password's, as a deployment gives them. The store turns `async_insert` off: a batch is one synchronous block, so its deduplication token holds.
+
 Tests: `REASONR_TEST_CLICKHOUSE=host:9000,user,password go test ./...` runs the engine's analytics conformance suite (`port/porttest.RunAnalytics`).
