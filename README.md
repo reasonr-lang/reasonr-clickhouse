@@ -18,12 +18,12 @@ analytics: analytics
 
 ## A cluster
 
-On a cluster of servers that each keep the whole data set, `cluster` names it in the servers' `remote_servers` and `engine_prefix` is the prefix ClickHouse gives the engines that keep a database's tables and rows on every server (the engine's docs name it). A tenant's database is made on every server, its tables' changes go through the database's log and its rows to every server through ClickHouse Keeper.
+On a cluster of servers that each keep the whole data set, `cluster` names it in the servers' `remote_servers`. A tenant's database is made on every server with the engines of copies the server has — a database engine and its tables' MergeTree engines of one prefix, found in `system.table_engines` and `system.database_engines` (`engine_prefix` sets it) — so its tables' changes go through the database's log and its rows to every server through ClickHouse Keeper.
 
 ```yaml
-analytics: { type: clickhouse, addr: "ch-0:9000,ch-1:9000,ch-2:9000", user: reasonr, password_env: CH_PASSWORD, cluster: reasonr, engine_prefix: <prefix> }
+analytics: { type: clickhouse, addr: "ch-0:9000,ch-1:9000,ch-2:9000", user: reasonr, password_env: CH_PASSWORD, cluster: reasonr }
 ```
 
 The first server that answers takes the queries and the next one when it is lost. A block is written when most servers have it and a read sees every such block, so a tenant's applied position is never behind its rows. A change of a database or a table waits for the servers that answer; a lost server takes it from the log when back. reasonr-deploy makes such a cluster of three servers, Keeper on each.
 
-Tests: `REASONR_TEST_CLICKHOUSE=host:9000,user,password go test ./...` runs the engine's analytics conformance suite (`port/porttest.RunAnalytics`); on a cluster, `a:9000|b:9000,user,password,cluster,prefix`.
+Tests: `REASONR_TEST_CLICKHOUSE=host:9000,user,password go test ./...` runs the engine's analytics conformance suite (`port/porttest.RunAnalytics`); on a cluster, `a:9000|b:9000,user,password,cluster`.

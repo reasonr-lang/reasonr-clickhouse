@@ -14,12 +14,12 @@
 // addr_env names the variable that holds the address instead (a deployment's).
 //
 // On a cluster of copies of one data set, cluster names it in the servers'
-// remote_servers and engine_prefix the prefix ClickHouse gives the engines
-// of a database and of its tables kept on every server: the tenants'
-// databases are made on every server, their tables' changes and rows go to
-// each.
+// remote_servers: the tenants' databases are made on every server with the
+// engines of copies the server has — a database engine and its MergeTree
+// tables' engines of one prefix (engine_prefix sets it) — so their tables'
+// changes and rows go to each.
 //
-//	analytics: { type: clickhouse, addr: "ch-0:9000,ch-1:9000,ch-2:9000", cluster: reasonr, engine_prefix: <the prefix> }
+//	analytics: { type: clickhouse, addr: "ch-0:9000,ch-1:9000,ch-2:9000", cluster: reasonr }
 //
 //	analytics: analytics
 package clickhouse
@@ -59,7 +59,8 @@ type Options struct {
 	Addrs          []string // the native protocol's addresses
 	User, Password string
 	// Cluster names the cluster of copies in the servers' remote_servers;
-	// EnginePrefix the prefix of its engines. Both or neither.
+	// EnginePrefix the prefix of its engines of copies — by default the
+	// one the server has.
 	Cluster, EnginePrefix string
 }
 
@@ -71,8 +72,8 @@ func Open(addrs []string, user, password string) (*Store, error) {
 
 // OpenWith connects to a server or a cluster.
 func OpenWith(o Options) (*Store, error) {
-	if (o.Cluster == "") != (o.EnginePrefix == "") {
-		return nil, errors.New("clickhouse: cluster and engine_prefix go together")
+	if o.Cluster == "" && o.EnginePrefix != "" {
+		return nil, errors.New("clickhouse: engine_prefix is a cluster's: set cluster")
 	}
 	settings := clickhouse.Settings{
 		// The databases spill a large group or sort to disk instead of
@@ -111,13 +112,33 @@ func OpenWith(o Options) (*Store, error) {
 		return nil, fmt.Errorf("clickhouse: %w", err)
 	}
 	s := &Store{conn: conn, cluster: o.Cluster, prefix: o.EnginePrefix}
-	if s.cluster == "" {
-		if err := s.checkTokens(ctx); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
+	var cerr error
+	switch {
+	case s.cluster == "":
+		cerr = s.checkTokens(ctx)
+	case s.prefix == "":
+		s.prefix, cerr = copiesPrefix(ctx, conn)
+	}
+	if cerr != nil {
+		_ = conn.Close()
+		return nil, cerr
 	}
 	return s, nil
+}
+
+// copiesPrefix is the prefix of the server's engines of copies: a table
+// engine that keeps its rows on every server, named the prefix and
+// MergeTree, and a database engine of the prefix alone — the shortest
+// such, as a server names them.
+func copiesPrefix(ctx context.Context, conn driver.Conn) (string, error) {
+	var prefix string
+	err := conn.QueryRow(ctx, `SELECT substring(name, 1, length(name) - 9) AS p FROM system.table_engines
+		WHERE supports_replication AND endsWith(name, 'MergeTree') AND p IN (SELECT name FROM system.database_engines)
+		ORDER BY length(name) LIMIT 1`).Scan(&prefix)
+	if err != nil || prefix == "" {
+		return "", fmt.Errorf("clickhouse: the server has no engines that keep a table on every server of a cluster: %v", err)
+	}
+	return prefix, nil
 }
 
 // checkTokens tells that one server drops a block repeated with its
