@@ -1,0 +1,8 @@
+<!-- The test server's merge_tree settings: a table keeps its last 10000
+     blocks' deduplication tokens, as the store checks when it connects.
+     A file in config.d: older servers ignore the setting as an argument. -->
+<clickhouse>
+    <merge_tree>
+        <non_replicated_deduplication_window>10000</non_replicated_deduplication_window>
+    </merge_tree>
+</clickhouse>

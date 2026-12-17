@@ -23,12 +23,14 @@ jobs:
         with:
           go-version: "1.27.4"
           cache-dependency-path: go.sum
-      # The server keeps a table's last blocks' deduplication tokens: its
-      # setting as an argument, which a service container cannot take.
+      # The server keeps a table's last blocks' deduplication tokens: a file
+      # of its config.d, which a service container cannot take (older
+      # servers ignore the setting as an argument).
       - name: clickhouse
         run: |
           docker run -d --name ch -e CLICKHOUSE_USER=reasonr -e CLICKHOUSE_PASSWORD=reasonr -p 19010:9000 \
-            clickhouse/clickhouse-server:${{ matrix.clickhouse }} -- --merge_tree.non_replicated_deduplication_window=10000
+            -v "$PWD/testdata/dedup.xml:/etc/clickhouse-server/config.d/dedup.xml:ro" \
+            clickhouse/clickhouse-server:${{ matrix.clickhouse }}
           for i in $(seq 60); do docker exec ch clickhouse-client -u reasonr --password reasonr -q "SELECT 1" && break; sleep 2; done
       - name: gofmt
         run: make fmt-check
