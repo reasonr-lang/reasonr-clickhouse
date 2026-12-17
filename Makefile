@@ -3,8 +3,8 @@ GO ?= go
 # otherwise they are skipped: make ch-up, then
 # REASONR_TEST_CLICKHOUSE=localhost:19010,reasonr,reasonr make test
 # The server keeps a table's last blocks' deduplication tokens, as the
-# store checks when it connects.
-CH_SERVER = -- --merge_tree.non_replicated_deduplication_window=10000
+# store checks when it connects: testdata/dedup.xml in its config.d.
+CH_SERVER = -v $(CURDIR)/testdata/dedup.xml:/etc/clickhouse-server/config.d/dedup.xml:ro
 
 .PHONY: all check fmt-check vet lint test test-race ch-up ch-down
 
@@ -28,7 +28,7 @@ test-race:
 	$(GO) test -race ./...
 
 ch-up:
-	docker run -d --name reasonr-ch -e CLICKHOUSE_USER=reasonr -e CLICKHOUSE_PASSWORD=reasonr -p 19010:9000 clickhouse/clickhouse-server:26.11 $(CH_SERVER)
+	docker run -d --name reasonr-ch -e CLICKHOUSE_USER=reasonr -e CLICKHOUSE_PASSWORD=reasonr -p 19010:9000 $(CH_SERVER) clickhouse/clickhouse-server:26.11
 
 ch-down:
 	docker rm -f reasonr-ch
