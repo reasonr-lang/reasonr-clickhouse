@@ -86,30 +86,52 @@ func OpenWith(o Options) (*Store, error) {
 		"async_insert": 0,
 	}
 	if o.Cluster != "" {
-		// A block is written when most servers have it, one after another
-		// in a table, and a read sees every such block: the applied
-		// position read after a server is lost is not behind its rows.
-		settings["insert_quorum"] = "auto"
-		settings["insert_quorum_parallel"] = 0
-		settings["select_sequential_consistency"] = 1
 		// A database's or a table's change waits for the servers that
 		// answer; a lost one takes it from the cluster's log when back.
 		settings["distributed_ddl_output_mode"] = "throw_only_active"
 	}
-	conn, err := clickhouse.Open(&clickhouse.Options{
-		Addr: o.Addrs,
-		Auth: clickhouse.Auth{Username: o.User, Password: o.Password},
-		// The first server that answers takes every query, the next one
-		// when it is lost.
-		ConnOpenStrategy: clickhouse.ConnOpenInOrder,
-		Settings:         settings,
-	})
+	open := func() (driver.Conn, error) {
+		conn, err := clickhouse.Open(&clickhouse.Options{
+			Addr: o.Addrs,
+			Auth: clickhouse.Auth{Username: o.User, Password: o.Password},
+			// The first server that answers takes every query, the next
+			// one when it is lost.
+			ConnOpenStrategy: clickhouse.ConnOpenInOrder,
+			Settings:         settings,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("clickhouse: %w", err)
+		}
+		if err := conn.Ping(context.Background()); err != nil {
+			return nil, fmt.Errorf("clickhouse: %w", err)
+		}
+		return conn, nil
+	}
+	conn, err := open()
 	if err != nil {
-		return nil, fmt.Errorf("clickhouse: %w", err)
+		return nil, err
 	}
 	ctx := context.Background()
-	if err := conn.Ping(ctx); err != nil {
-		return nil, fmt.Errorf("clickhouse: %w", err)
+	if o.Cluster != "" {
+		var n uint64
+		if err := conn.QueryRow(ctx, "SELECT count() FROM system.clusters WHERE cluster = ?", o.Cluster).Scan(&n); err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("clickhouse: the cluster %s: %w", o.Cluster, err)
+		}
+		if n > 1 {
+			// A block is written when most servers have it, one after
+			// another in a table, and a read sees every such block: the
+			// applied position read after a server is lost is not behind
+			// its rows. A cluster of one server (a restore's) waits for no
+			// quorum: it would wait for ever.
+			settings["insert_quorum"] = "auto"
+			settings["insert_quorum_parallel"] = 0
+			settings["select_sequential_consistency"] = 1
+			_ = conn.Close()
+			if conn, err = open(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	s := &Store{conn: conn, cluster: o.Cluster, prefix: o.EnginePrefix}
 	var cerr error
