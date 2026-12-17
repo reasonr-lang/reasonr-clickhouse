@@ -136,7 +136,8 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 			"CREATE TABLE IF NOT EXISTS " + rowsTable(tenant) + ` (
 				type LowCardinality(String), event LowCardinality(String), at DateTime64(6, 'UTC'),
 				position UInt64, seq UInt32, id String
-			) ENGINE = ` + s.engine("MergeTree") + ` PARTITION BY toYYYYMM(at) ORDER BY (type, event, at, position, seq)`,
+			) ENGINE = ` + s.engine("MergeTree") + ` PARTITION BY toYYYYMM(at) ORDER BY (type, event, at, position, seq)
+			SETTINGS min_bytes_for_wide_part = 268435456`,
 			"CREATE TABLE IF NOT EXISTS " + db + ".applied (k UInt8, pos UInt64) ENGINE = " + s.engine("ReplacingMergeTree(pos)") + " ORDER BY k",
 		}
 		// The types' columns in one statement: each ALTER is a change of
@@ -640,8 +641,10 @@ func (s *Store) ReplaceAnalytics(ctx context.Context, tenant port.Tenant, l *por
 	if err := s.conn.Exec(ctx, "TRUNCATE TABLE "+ident(database(tenant))+".applied"); err != nil {
 		return fmt.Errorf("clickhouse: %w", err)
 	}
-	if err := s.insert(ctx, tenant, rows, 0); err != nil {
-		return err
+	for _, part := range blocks(rows, rebuildBlock) {
+		if err := s.insert(ctx, tenant, part, 0); err != nil {
+			return err
+		}
 	}
 	for _, t := range l.Tables {
 		if len(t.Scope) > 0 {
@@ -673,6 +676,32 @@ func (s *Store) ReplaceAnalytics(ctx context.Context, tenant port.Tenant, l *por
 		}
 	}
 	return s.conn.Exec(ctx, "INSERT INTO "+ident(database(tenant))+".applied (k, pos) VALUES (0, ?)", uint64(upto))
+}
+
+// rebuildBlock is the rows of a rebuild's block. A wide table's block takes
+// a server's memory by its columns, and a part of over 256 MB a file per
+// column: a tenant's whole history in one block would take both.
+const rebuildBlock = 50000
+
+// blocks splits the rows of several types into blocks of at most n rows.
+func blocks(groups []port.AnalyticsRows, n int) [][]port.AnalyticsRows {
+	var out [][]port.AnalyticsRows
+	var cur []port.AnalyticsRows
+	size := 0
+	for _, g := range groups {
+		for len(g.Rows) > 0 {
+			take := min(len(g.Rows), n-size)
+			cur = append(cur, port.AnalyticsRows{Tenant: g.Tenant, Table: g.Table, Rows: g.Rows[:take]})
+			g.Rows = g.Rows[take:]
+			if size += take; size == n {
+				out, cur, size = append(out, cur), nil, 0
+			}
+		}
+	}
+	if len(cur) > 0 {
+		out = append(out, cur)
+	}
+	return out
 }
 
 // lit is a string literal.

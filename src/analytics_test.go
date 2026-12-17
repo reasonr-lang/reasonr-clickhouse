@@ -30,3 +30,21 @@ func TestAnalytics(t *testing.T) {
 		return s
 	})
 }
+
+// TestBlocks: a rebuild's rows by blocks of at most n, the types kept.
+func TestBlocks(t *testing.T) {
+	a, b := &port.AnalyticsTable{Type: "A"}, &port.AnalyticsTable{Type: "B"}
+	rows := func(n int) []port.AnalyticsRow { return make([]port.AnalyticsRow, n) }
+	got := blocks([]port.AnalyticsRows{{Table: a, Rows: rows(5)}, {Table: b, Rows: rows(4)}}, 3)
+	var sizes []int
+	for _, blk := range got {
+		n := 0
+		for _, g := range blk {
+			n += len(g.Rows)
+		}
+		sizes = append(sizes, n)
+	}
+	if len(got) != 3 || sizes[0] != 3 || sizes[1] != 3 || sizes[2] != 3 || got[1][0].Table != a || got[1][1].Table != b {
+		t.Errorf("blocks: %v", sizes)
+	}
+}
