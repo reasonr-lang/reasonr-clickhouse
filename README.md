@@ -26,4 +26,4 @@ analytics: { type: clickhouse, addr: "ch-0:9000,ch-1:9000,ch-2:9000", user: reas
 
 The first server that answers takes the queries and the next one when it is lost. A block is written when most servers have it and a read sees every such block, so a tenant's applied position is never behind its rows. A change of a database or a table waits for the servers that answer; a lost server takes it from the log when back. reasonr-deploy makes such a cluster of three servers, Keeper on each.
 
-Tests: `REASONR_TEST_CLICKHOUSE=host:9000,user,password go test ./...` runs the engine's analytics conformance suite (`port/porttest.RunAnalytics`); on a cluster, `a:9000|b:9000,user,password,cluster`.
+Tests: `make ch-up`, then `REASONR_TEST_CLICKHOUSE=localhost:19010,reasonr,reasonr make check`, or `REASONR_TEST_CLICKHOUSE=host:9000,user,password go test ./...` runs the engine's analytics conformance suite (`port/porttest.RunAnalytics`); on a cluster, `a:9000|b:9000,user,password,cluster`.
