@@ -132,12 +132,12 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 	for _, tenant := range tenants {
 		db := ident(database(tenant))
 		stmts := []string{
-			"CREATE DATABASE IF NOT EXISTS " + db,
+			s.createDatabase(db),
 			"CREATE TABLE IF NOT EXISTS " + rowsTable(tenant) + ` (
 				type LowCardinality(String), event LowCardinality(String), at DateTime64(6, 'UTC'),
 				position UInt64, seq UInt32, id String
-			) ENGINE = MergeTree PARTITION BY toYYYYMM(at) ORDER BY (type, event, at, position, seq)`,
-			"CREATE TABLE IF NOT EXISTS " + db + ".applied (k UInt8, pos UInt64) ENGINE = ReplacingMergeTree(pos) ORDER BY k",
+			) ENGINE = ` + s.engine("MergeTree") + ` PARTITION BY toYYYYMM(at) ORDER BY (type, event, at, position, seq)`,
+			"CREATE TABLE IF NOT EXISTS " + db + ".applied (k UInt8, pos UInt64) ENGINE = " + s.engine("ReplacingMergeTree(pos)") + " ORDER BY k",
 		}
 		// The types' columns in one statement: each ALTER is a change of
 		// the table's metadata, and a new tenant's first rows add many.
@@ -154,7 +154,7 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 			if len(t.Scope) > 0 {
 				// The entities' current scope fields, the latest version kept.
 				stmts = append(stmts, "CREATE TABLE IF NOT EXISTS "+scopeTable(tenant, t.Type)+
-					" (id String, version UInt64) ENGINE = ReplacingMergeTree(version) ORDER BY id")
+					" (id String, version UInt64) ENGINE = "+s.engine("ReplacingMergeTree(version)")+" ORDER BY id")
 				scope := make([]string, len(t.Scope))
 				for i, c := range t.Scope {
 					scope[i] = "ADD COLUMN IF NOT EXISTS " + ident("@"+c.Name) + " " + columnType(c)
@@ -163,7 +163,7 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 			}
 		}
 		for _, r := range l.Rollups {
-			stmts = append(stmts, rollupDDL(tenant, &r)...)
+			stmts = append(stmts, s.rollupDDL(tenant, &r)...)
 		}
 		for _, q := range stmts {
 			if err := s.conn.Exec(ctx, q); err != nil {
@@ -193,7 +193,7 @@ func rollupKeys(r *port.RollupTable) []string {
 	return out
 }
 
-func rollupDDL(tenant port.Tenant, r *port.RollupTable) []string {
+func (s *Store) rollupDDL(tenant port.Tenant, r *port.RollupTable) []string {
 	var cols []string
 	for _, k := range r.Keys {
 		cols = append(cols, ident(k.Name)+" "+nullable(k.Kind))
@@ -205,7 +205,7 @@ func rollupDDL(tenant port.Tenant, r *port.RollupTable) []string {
 		switch m.Func {
 		case port.AggCountDistinct:
 			stmts = append(stmts, "CREATE TABLE IF NOT EXISTS "+rollupDistinct(tenant, r.Name, m.Name)+" ("+strings.Join(cols, ", ")+", v "+nullable(m.Kind)+
-				") ENGINE = ReplacingMergeTree ORDER BY ("+keys+", v) SETTINGS allow_nullable_key = 1")
+				") ENGINE = "+s.engine("ReplacingMergeTree")+" ORDER BY ("+keys+", v) SETTINGS allow_nullable_key = 1")
 		case port.AggCount:
 			main = append(main, ident(m.Name)+" SimpleAggregateFunction(sum, Int64)")
 		case port.AggSum:
@@ -217,7 +217,7 @@ func rollupDDL(tenant port.Tenant, r *port.RollupTable) []string {
 		}
 	}
 	return append([]string{"CREATE TABLE IF NOT EXISTS " + rollupTable(tenant, r.Name) + " (" + strings.Join(main, ", ") +
-		") ENGINE = AggregatingMergeTree ORDER BY (" + keys + ") SETTINGS allow_nullable_key = 1"}, stmts...)
+		") ENGINE = " + s.engine("AggregatingMergeTree") + " ORDER BY (" + keys + ") SETTINGS allow_nullable_key = 1"}, stmts...)
 }
 
 // nullable is a kind's nullable type (LowCardinality outside for an enum).
@@ -1090,7 +1090,7 @@ func literal(k port.AnalyticsKind, v port.Scalar) (string, error) {
 func (s *Store) DropTenant(ctx context.Context, tenant port.Tenant) error {
 	// SYNC: the tables' data goes now, not after the server's delay for an
 	// UNDROP — an ephemeral tenant's run makes many.
-	if err := s.conn.Exec(ctx, "DROP DATABASE IF EXISTS "+ident(database(tenant))+" SYNC"); err != nil {
+	if err := s.conn.Exec(ctx, "DROP DATABASE IF EXISTS "+ident(database(tenant))+s.onCluster()+" SYNC"); err != nil {
 		return fmt.Errorf("clickhouse: %w", err)
 	}
 	return nil
@@ -1146,10 +1146,10 @@ func (s *Store) EnsureBIUser(ctx context.Context, tenant port.Tenant, password s
 	db := database(tenant)
 	user := db + "_bi"
 	stmts := []string{
-		"CREATE DATABASE IF NOT EXISTS " + ident(db),
-		"CREATE USER IF NOT EXISTS " + ident(user) + " IDENTIFIED WITH sha256_password BY '" + password + "'",
-		"ALTER USER " + ident(user) + " IDENTIFIED WITH sha256_password BY '" + password + "'",
-		"GRANT SELECT ON " + ident(db) + ".* TO " + ident(user),
+		s.createDatabase(ident(db)),
+		"CREATE USER IF NOT EXISTS " + ident(user) + s.onCluster() + " IDENTIFIED WITH sha256_password BY '" + password + "'",
+		"ALTER USER " + ident(user) + s.onCluster() + " IDENTIFIED WITH sha256_password BY '" + password + "'",
+		"GRANT" + s.onCluster() + " SELECT ON " + ident(db) + ".* TO " + ident(user),
 	}
 	for _, q := range stmts {
 		if err := s.conn.Exec(ctx, q); err != nil {

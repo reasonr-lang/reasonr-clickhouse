@@ -10,18 +10,19 @@ import (
 )
 
 // TestAnalytics: the analytics stores' conformance suite on a ClickHouse
-// server (REASONR_TEST_CLICKHOUSE: addr,user,password).
+// server (REASONR_TEST_CLICKHOUSE: addr,user,password) or a cluster
+// (addr|addr|…,user,password,cluster,engine prefix).
 func TestAnalytics(t *testing.T) {
 	cfg := os.Getenv("REASONR_TEST_CLICKHOUSE")
 	if cfg == "" {
-		t.Skip("REASONR_TEST_CLICKHOUSE is not set (host:9000,user,password)")
+		t.Skip("REASONR_TEST_CLICKHOUSE is not set (host:9000,user,password[,cluster,engine prefix])")
 	}
 	p := strings.Split(cfg, ",")
-	for len(p) < 3 {
+	for len(p) < 5 {
 		p = append(p, "")
 	}
 	porttest.RunAnalytics(t, func(t *testing.T) port.AnalyticsStore {
-		s, err := Open([]string{p[0]}, p[1], p[2])
+		s, err := OpenWith(Options{Addrs: strings.Split(p[0], "|"), User: p[1], Password: p[2], Cluster: p[3], EnginePrefix: p[4]})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -13,11 +13,22 @@
 //
 // addr_env names the variable that holds the address instead (a deployment's).
 //
+// On a cluster of copies of one data set, cluster names it in the servers'
+// remote_servers and engine_prefix the prefix ClickHouse gives the engines
+// of a database and of its tables kept on every server: the tenants'
+// databases are made on every server, their tables' changes and rows go to
+// each.
+//
+//	analytics: { type: clickhouse, addr: "ch-0:9000,ch-1:9000,ch-2:9000", cluster: reasonr, engine_prefix: <the prefix> }
+//
 //	analytics: analytics
 package clickhouse
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -32,45 +43,148 @@ import (
 // Store is the analytics on a ClickHouse server.
 type Store struct {
 	conn driver.Conn
+	// cluster names the servers' cluster; "" — one server.
+	cluster string
+	// prefix is the cluster's engines' prefix.
+	prefix string
 }
 
 var _ port.AnalyticsStore = (*Store)(nil)
 
-// New returns a store over a connection.
+// New returns a store over a connection to one server.
 func New(conn driver.Conn) *Store { return &Store{conn: conn} }
+
+// Options are a store's connection.
+type Options struct {
+	Addrs          []string // the native protocol's addresses
+	User, Password string
+	// Cluster names the cluster of copies in the servers' remote_servers;
+	// EnginePrefix the prefix of its engines. Both or neither.
+	Cluster, EnginePrefix string
+}
 
 // Open connects to a server: its native protocol's addresses, the user and
 // its password.
 func Open(addrs []string, user, password string) (*Store, error) {
+	return OpenWith(Options{Addrs: addrs, User: user, Password: password})
+}
+
+// OpenWith connects to a server or a cluster.
+func OpenWith(o Options) (*Store, error) {
+	if (o.Cluster == "") != (o.EnginePrefix == "") {
+		return nil, errors.New("clickhouse: cluster and engine_prefix go together")
+	}
+	settings := clickhouse.Settings{
+		// The databases spill a large group or sort to disk instead of
+		// failing (§4 of plan 0047).
+		"max_bytes_before_external_group_by": 1 << 30,
+		"max_bytes_before_external_sort":     1 << 30,
+		// A batch is one synchronous block: its deduplication token
+		// makes a repeat a no-op. Asynchronous inserts, on by default
+		// in newer servers, skip the token and wait for a flush.
+		"async_insert": 0,
+	}
+	if o.Cluster != "" {
+		// A block is written when most servers have it, one after another
+		// in a table, and a read sees every such block: the applied
+		// position read after a server is lost is not behind its rows.
+		settings["insert_quorum"] = "auto"
+		settings["insert_quorum_parallel"] = 0
+		settings["select_sequential_consistency"] = 1
+		// A database's or a table's change waits for the servers that
+		// answer; a lost one takes it from the cluster's log when back.
+		settings["distributed_ddl_output_mode"] = "throw_only_active"
+	}
 	conn, err := clickhouse.Open(&clickhouse.Options{
-		Addr: addrs,
-		Auth: clickhouse.Auth{Username: user, Password: password},
-		Settings: clickhouse.Settings{
-			// The databases spill a large group or sort to disk instead of
-			// failing (§4 of plan 0047).
-			"max_bytes_before_external_group_by": 1 << 30,
-			"max_bytes_before_external_sort":     1 << 30,
-			// A batch is one synchronous block: its deduplication token
-			// makes a repeat a no-op. Asynchronous inserts, on by default
-			// in newer servers, skip the token and wait for a flush.
-			"async_insert": 0,
-		},
+		Addr: o.Addrs,
+		Auth: clickhouse.Auth{Username: o.User, Password: o.Password},
+		// The first server that answers takes every query, the next one
+		// when it is lost.
+		ConnOpenStrategy: clickhouse.ConnOpenInOrder,
+		Settings:         settings,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("clickhouse: %w", err)
 	}
-	if err := conn.Ping(context.Background()); err != nil {
+	ctx := context.Background()
+	if err := conn.Ping(ctx); err != nil {
 		return nil, fmt.Errorf("clickhouse: %w", err)
 	}
-	return New(conn), nil
+	s := &Store{conn: conn, cluster: o.Cluster, prefix: o.EnginePrefix}
+	if s.cluster == "" {
+		if err := s.checkTokens(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+	}
+	return s, nil
 }
+
+// checkTokens tells that one server drops a block repeated with its
+// deduplication token: a table keeps no tokens unless the server's
+// merge_tree settings give it a window (reasonr-deploy's clickhouse does),
+// and without one a batch retried after a failure counts twice. A cluster's
+// tables keep them by default.
+func (s *Store) checkTokens(ctx context.Context) error {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return err
+	}
+	db := ident("reasonr_check_" + hex.EncodeToString(b[:]))
+	defer func() { _ = s.conn.Exec(context.WithoutCancel(ctx), "DROP DATABASE IF EXISTS "+db+" SYNC") }()
+	for _, q := range []string{
+		"CREATE DATABASE " + db,
+		"CREATE TABLE " + db + ".blocks (n UInt8) ENGINE = MergeTree ORDER BY n",
+	} {
+		if err := s.conn.Exec(ctx, q); err != nil {
+			return fmt.Errorf("clickhouse: %w", err)
+		}
+	}
+	tctx := clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{"insert_deduplication_token": "check"}))
+	for range 2 {
+		if err := s.conn.Exec(tctx, "INSERT INTO "+db+".blocks VALUES (1)"); err != nil {
+			return fmt.Errorf("clickhouse: %w", err)
+		}
+	}
+	var n uint64
+	if err := s.conn.QueryRow(ctx, "SELECT count() FROM "+db+".blocks").Scan(&n); err != nil {
+		return fmt.Errorf("clickhouse: %w", err)
+	}
+	if n != 1 {
+		return errors.New("clickhouse: the server keeps no deduplication tokens of a table's blocks, so a retried batch would count twice: " +
+			"give its merge_tree settings a deduplication window of 10000 blocks (the engine's docs, Stores: ClickHouse)")
+	}
+	return nil
+}
+
+// onCluster runs a database's or a user's change on every server.
+func (s *Store) onCluster() string {
+	if s.cluster == "" {
+		return ""
+	}
+	return " ON CLUSTER " + ident(s.cluster)
+}
+
+// createDatabase makes a database, on a cluster on every server with the
+// engine that keeps its tables' changes on each.
+func (s *Store) createDatabase(db string) string {
+	q := "CREATE DATABASE IF NOT EXISTS " + db + s.onCluster()
+	if s.prefix != "" {
+		q += " ENGINE = " + s.prefix
+	}
+	return q
+}
+
+// engine is a table's engine: on a cluster, its kind that keeps the rows on
+// every server.
+func (s *Store) engine(e string) string { return s.prefix + e }
 
 // Close closes the connections.
 func (s *Store) Close() error { return s.conn.Close() }
 
 func init() {
 	registry.RegisterStore("clickhouse", func(n *port.Node, _ registry.Deps) (any, error) {
-		if err := n.Only("type", "addr", "addr_env", "user", "password", "password_env"); err != nil {
+		if err := n.Only("type", "addr", "addr_env", "user", "password", "password_env", "cluster", "engine_prefix"); err != nil {
 			return nil, err
 		}
 		addr, err := n.String("addr", "")
@@ -96,6 +210,14 @@ func init() {
 		if env, _ := n.String("password_env", ""); password == "" && env != "" {
 			password = os.Getenv(env)
 		}
-		return Open(strings.Split(addr, ","), user, password)
+		cluster, err := n.String("cluster", "")
+		if err != nil {
+			return nil, err
+		}
+		prefix, err := n.String("engine_prefix", "")
+		if err != nil {
+			return nil, err
+		}
+		return OpenWith(Options{Addrs: strings.Split(addr, ","), User: user, Password: password, Cluster: cluster, EnginePrefix: prefix})
 	})
 }
