@@ -26,8 +26,8 @@ github.com/shopspring/decimal v1.6.0 h1:DcTwjCj4tJPLuGZYsR9W0hyX9pQwMIkdo26Ig1T9
 github.com/shopspring/decimal v1.6.0/go.mod h1:gawqmDU56v4yIKSwfBSFip1HdCCXN8/+DMd9qYNcwME=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
-github.com/tycheg/reasonr-engine/port v0.7.9 h1:eJuZY63Sf0h47Fc+NFNLVNylDseBydUEFhQdw2XTWpk=
-github.com/tycheg/reasonr-engine/port v0.7.9/go.mod h1:LbU8trZFkH6F0m/zZBUgUDNO6j1eSypL4MdGeE+WNLQ=
+github.com/tycheg/reasonr-engine/port v0.7.10 h1:pT7RfkHNbUCLSuqXEHyuegpjCfYfLZCgcBv42rMabbI=
+github.com/tycheg/reasonr-engine/port v0.7.10/go.mod h1:LbU8trZFkH6F0m/zZBUgUDNO6j1eSypL4MdGeE+WNLQ=
 github.com/xyproto/randomstring v1.0.5 h1:YtlWPoRdgMu3NZtP45drfy1GKoojuR7hmRcnhZqKjWU=
 github.com/xyproto/randomstring v1.0.5/go.mod h1:rgmS5DeNXLivK7YprL0pY+lTuhNQW3iGxZ18UQApw/E=
 go.opentelemetry.io/otel v1.47.0 h1:j7ALJ/zgkS7Z6aeJW09p8VC9804bC+PpeTfCD4XPnOM=
