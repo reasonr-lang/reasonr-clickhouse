@@ -12,7 +12,27 @@ import (
 // TestAnalytics: the analytics stores' conformance suite on a ClickHouse
 // server (REASONR_TEST_CLICKHOUSE: addr,user,password) or a cluster
 // (addr|addr|…,user,password,cluster).
-func TestAnalytics(t *testing.T) {
+func TestAnalytics(t *testing.T) { testAnalytics(t, "") }
+
+// TestAnalyticsZstd: the suite with the codecs by kind (compression:
+// zstd(1), compiler plan 0052, P6): the server takes every column's codec.
+func TestAnalyticsZstd(t *testing.T) { testAnalytics(t, "zstd(1)") }
+
+// TestCompression: the compression setting's forms.
+func TestCompression(t *testing.T) {
+	for in, want := range map[string]int{"": 0, "lz4": 0, "zstd(1)": 1, "zstd(9)": 9} {
+		if got, err := zstdLevel(in); err != nil || got != want {
+			t.Errorf("%q: %d %v", in, got, err)
+		}
+	}
+	for _, bad := range []string{"zstd", "zstd(0)", "zstd(10)", "gzip", "zstd(1)x"} {
+		if _, err := zstdLevel(bad); err == nil {
+			t.Errorf("%q taken", bad)
+		}
+	}
+}
+
+func testAnalytics(t *testing.T, compression string) {
 	cfg := os.Getenv("REASONR_TEST_CLICKHOUSE")
 	if cfg == "" {
 		t.Skip("REASONR_TEST_CLICKHOUSE is not set (host:9000,user,password[,cluster])")
@@ -22,7 +42,7 @@ func TestAnalytics(t *testing.T) {
 		p = append(p, "")
 	}
 	porttest.RunAnalytics(t, func(t *testing.T) port.AnalyticsStore {
-		s, err := OpenWith(Options{Addrs: strings.Split(p[0], "|"), User: p[1], Password: p[2], Cluster: p[3]})
+		s, err := OpenWith(Options{Addrs: strings.Split(p[0], "|"), User: p[1], Password: p[2], Cluster: p[3], Compression: compression})
 		if err != nil {
 			t.Fatal(err)
 		}
