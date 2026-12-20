@@ -122,6 +122,37 @@ func columnType(c port.AnalyticsColumn) string {
 	return "Nullable(" + kindType(c.Kind) + ")"
 }
 
+// codec is a column's codec by its kind at the store's ZSTD level (compiler
+// plan 0052, P6): integers, durations, times of day and dates T64 then ZSTD,
+// floats Gorilla then ZSTD, the others ZSTD; enums stay LowCardinality, and
+// at level 0 every column has the server's default (LZ4).
+func (s *Store) codec(c port.AnalyticsColumn) string {
+	if s.zstd == 0 || c.Kind == port.AEnum {
+		return ""
+	}
+	z := fmt.Sprintf("ZSTD(%d)", s.zstd)
+	if c.List {
+		return " CODEC(" + z + ")"
+	}
+	switch c.Kind {
+	case port.AInt, port.ADuration, port.ATime, port.ADate:
+		return " CODEC(T64, " + z + ")"
+	case port.AFloat:
+		return " CODEC(Gorilla, " + z + ")"
+	}
+	return " CODEC(" + z + ")"
+}
+
+// rowCodecs are the codecs of the wide table's own columns: the time and
+// the position grow within a part's order — Delta then ZSTD.
+func (s *Store) rowCodecs() (at, position, id string) {
+	if s.zstd == 0 {
+		return "", "", ""
+	}
+	z := fmt.Sprintf("ZSTD(%d)", s.zstd)
+	return " CODEC(Delta, " + z + ")", " CODEC(Delta, " + z + ")", " CODEC(" + z + ")"
+}
+
 // EnsureWhole: the engine gives a tenant's every table at once — they are
 // columns of one wide table, added by one ALTER, not one per type.
 func (s *Store) EnsureWhole() bool { return true }
@@ -131,11 +162,12 @@ func (s *Store) EnsureWhole() bool { return true }
 func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, tenants []port.Tenant) error {
 	for _, tenant := range tenants {
 		db := ident(database(tenant))
+		at, pos, id := s.rowCodecs()
 		stmts := []string{
 			s.createDatabase(db),
 			"CREATE TABLE IF NOT EXISTS " + rowsTable(tenant) + ` (
-				type LowCardinality(String), event LowCardinality(String), at DateTime64(6, 'UTC'),
-				position UInt64, seq UInt32, id String
+				type LowCardinality(String), event LowCardinality(String), at DateTime64(6, 'UTC')` + at + `,
+				position UInt64` + pos + `, seq UInt32` + pos + `, id String` + id + `
 			) ENGINE = ` + s.engine("MergeTree") + ` PARTITION BY toYYYYMM(at) ORDER BY (type, event, at, position, seq)
 			SETTINGS min_bytes_for_wide_part = 268435456`,
 			"CREATE TABLE IF NOT EXISTS " + db + ".applied (k UInt8, pos UInt64) ENGINE = " + s.engine("ReplacingMergeTree(pos)") + " ORDER BY k",
@@ -145,7 +177,7 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 		var adds []string
 		for _, t := range l.Tables {
 			for _, c := range t.Columns {
-				adds = append(adds, "ADD COLUMN IF NOT EXISTS "+ident(columnName(t.Type, c.Name))+" "+columnType(c))
+				adds = append(adds, "ADD COLUMN IF NOT EXISTS "+ident(columnName(t.Type, c.Name))+" "+columnType(c)+s.codec(c))
 			}
 		}
 		if len(adds) > 0 {
@@ -158,7 +190,7 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 					" (id String, version UInt64) ENGINE = "+s.engine("ReplacingMergeTree(version)")+" ORDER BY id")
 				scope := make([]string, len(t.Scope))
 				for i, c := range t.Scope {
-					scope[i] = "ADD COLUMN IF NOT EXISTS " + ident("@"+c.Name) + " " + columnType(c)
+					scope[i] = "ADD COLUMN IF NOT EXISTS " + ident("@"+c.Name) + " " + columnType(c) + s.codec(c)
 				}
 				stmts = append(stmts, "ALTER TABLE "+scopeTable(tenant, t.Type)+" "+strings.Join(scope, ", "))
 			}

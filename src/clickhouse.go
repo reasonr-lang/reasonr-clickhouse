@@ -47,6 +47,9 @@ type Store struct {
 	cluster string
 	// prefix is the cluster's engines' prefix.
 	prefix string
+	// zstd is the ZSTD level of the columns' codecs by kind (compression:
+	// zstd(n), compiler plan 0052, P6); 0 — the server's default, LZ4.
+	zstd int
 }
 
 var _ port.AnalyticsStore = (*Store)(nil)
@@ -62,6 +65,31 @@ type Options struct {
 	// EnginePrefix the prefix of its engines of copies — by default the
 	// one the server has.
 	Cluster, EnginePrefix string
+	// Compression is the columns' compression: "lz4" (the server's
+	// default), or "zstd(1)" … "zstd(9)": a codec by the column's kind
+	// with ZSTD at that level (plan 0052, P6); "" — DefaultCompression.
+	Compression string
+}
+
+// DefaultCompression is the compression of a store that names none: the
+// measurement of plan 0052 §4 kept LZ4 — on 100 million events ZSTD and the
+// codecs by kind took no less disk (a unique id's text is most of a row)
+// and read the year's page 6–10 % slower.
+const DefaultCompression = "lz4"
+
+// zstdLevel reads a compression setting: 0 for lz4.
+func zstdLevel(c string) (int, error) {
+	if c == "" {
+		c = DefaultCompression
+	}
+	if c == "lz4" {
+		return 0, nil
+	}
+	var n int
+	if _, err := fmt.Sscanf(c, "zstd(%d)", &n); err != nil || n < 1 || n > 9 || fmt.Sprintf("zstd(%d)", n) != c {
+		return 0, fmt.Errorf("clickhouse: compression %q: lz4, or zstd(1) to zstd(9)", c)
+	}
+	return n, nil
 }
 
 // Open connects to a server: its native protocol's addresses, the user and
@@ -74,6 +102,10 @@ func Open(addrs []string, user, password string) (*Store, error) {
 func OpenWith(o Options) (*Store, error) {
 	if o.Cluster == "" && o.EnginePrefix != "" {
 		return nil, errors.New("clickhouse: engine_prefix is a cluster's: set cluster")
+	}
+	level, err := zstdLevel(o.Compression)
+	if err != nil {
+		return nil, err
 	}
 	settings := clickhouse.Settings{
 		// The databases spill a large group or sort to disk instead of
@@ -133,7 +165,7 @@ func OpenWith(o Options) (*Store, error) {
 			}
 		}
 	}
-	s := &Store{conn: conn, cluster: o.Cluster, prefix: o.EnginePrefix}
+	s := &Store{conn: conn, cluster: o.Cluster, prefix: o.EnginePrefix, zstd: level}
 	var cerr error
 	switch {
 	case s.cluster == "":
@@ -225,9 +257,12 @@ func (s *Store) engine(e string) string { return s.prefix + e }
 // Close closes the connections.
 func (s *Store) Close() error { return s.conn.Close() }
 
+// Ping answers whether the server can be reached now (port.Pinger).
+func (s *Store) Ping(ctx context.Context) error { return s.conn.Ping(ctx) }
+
 func init() {
 	registry.RegisterStore("clickhouse", func(n *port.Node, _ registry.Deps) (any, error) {
-		if err := n.Only("type", "addr", "addr_env", "user", "password", "password_env", "cluster", "engine_prefix"); err != nil {
+		if err := n.Only("type", "addr", "addr_env", "user", "password", "password_env", "cluster", "engine_prefix", "compression"); err != nil {
 			return nil, err
 		}
 		addr, err := n.String("addr", "")
@@ -261,6 +296,10 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
-		return OpenWith(Options{Addrs: strings.Split(addr, ","), User: user, Password: password, Cluster: cluster, EnginePrefix: prefix})
+		compression, err := n.String("compression", "")
+		if err != nil {
+			return nil, err
+		}
+		return OpenWith(Options{Addrs: strings.Split(addr, ","), User: user, Password: password, Cluster: cluster, EnginePrefix: prefix, Compression: compression})
 	})
 }
