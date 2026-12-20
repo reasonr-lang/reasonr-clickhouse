@@ -257,6 +257,9 @@ func (s *Store) engine(e string) string { return s.prefix + e }
 // Close closes the connections.
 func (s *Store) Close() error { return s.conn.Close() }
 
+// Ping answers whether the server can be reached now (port.Pinger).
+func (s *Store) Ping(ctx context.Context) error { return s.conn.Ping(ctx) }
+
 func init() {
 	registry.RegisterStore("clickhouse", func(n *port.Node, _ registry.Deps) (any, error) {
 		if err := n.Only("type", "addr", "addr_env", "user", "password", "password_env", "cluster", "engine_prefix", "compression"); err != nil {
