@@ -6,7 +6,7 @@ GO ?= go
 # store checks when it connects: testdata/dedup.xml in its config.d.
 CH_SERVER = -v $(CURDIR)/testdata/dedup.xml:/etc/clickhouse-server/config.d/dedup.xml:ro
 
-.PHONY: all check fmt-check vet lint test test-race ch-up ch-down
+.PHONY: all check fmt-check vet lint test test-race ch-up ch-down api-diff
 
 all: check
 
@@ -32,3 +32,8 @@ ch-up:
 
 ch-down:
 	docker rm -f reasonr-ch
+
+# The Go API changes since the last release (compiler plan 0056, F3): an
+# incompatible one fails unless a commit says why (Breaks-API: <why>).
+api-diff:
+	ci/api-diff.sh .
