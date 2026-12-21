@@ -1,5 +1,7 @@
 # reasonr-clickhouse
 
+[![CI](https://github.com/reasonr-lang/reasonr-clickhouse/actions/workflows/ci.yml/badge.svg)](https://github.com/reasonr-lang/reasonr-clickhouse/actions/workflows/ci.yml) [![coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Freasonr-lang%2Freasonr-site%2Fstatus%2Freasonr-clickhouse%2Fcoverage.json)](https://reasonr.dev/status/) [![tests](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Freasonr-lang%2Freasonr-site%2Fstatus%2Freasonr-clickhouse%2Ftests.json)](https://reasonr.dev/status/) [![release](https://img.shields.io/github/v/tag/reasonr-lang/reasonr-clickhouse?filter=v*&label=release)](https://github.com/reasonr-lang/reasonr-clickhouse/tags) [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) [![Go reference](https://pkg.go.dev/badge/github.com/reasonr-lang/reasonr-clickhouse.svg)](https://pkg.go.dev/github.com/reasonr-lang/reasonr-clickhouse)
+
 ReasonR's analytics store on ClickHouse (compiler plan 0047): the rows of every event of every entity and the aggregate searches over them, for large tenants.
 
 - **A database per tenant** (`an_<tenant>`): a tenant's BI user is given its own database and reaches no other tenant's rows.
