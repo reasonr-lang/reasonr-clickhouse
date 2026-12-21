@@ -32,7 +32,7 @@ jobs:
       # servers ignore the setting as an argument).
       - name: clickhouse
         run: |
-          docker run -d --name ch -e CLICKHOUSE_USER=reasonr -e CLICKHOUSE_PASSWORD=reasonr -p 19010:9000 \
+          docker run -d --name ch -e CLICKHOUSE_USER=reasonr -e CLICKHOUSE_PASSWORD=reasonr -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 -p 19010:9000 \
             -v "$PWD/testdata/dedup.xml:/etc/clickhouse-server/config.d/dedup.xml:ro" \
             clickhouse/clickhouse-server:${{ matrix.clickhouse }}
           for i in $(seq 60); do docker exec ch clickhouse-client -u reasonr --password reasonr -q "SELECT 1" && break; sleep 2; done
