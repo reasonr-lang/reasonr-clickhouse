@@ -28,7 +28,7 @@ test-race:
 	$(GO) test -race ./...
 
 ch-up:
-	docker run -d --name reasonr-ch -e CLICKHOUSE_USER=reasonr -e CLICKHOUSE_PASSWORD=reasonr -p 19010:9000 $(CH_SERVER) clickhouse/clickhouse-server:26.11
+	docker run -d --name reasonr-ch -e CLICKHOUSE_USER=reasonr -e CLICKHOUSE_PASSWORD=reasonr -e CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1 -p 19010:9000 $(CH_SERVER) clickhouse/clickhouse-server:26.11
 
 ch-down:
 	docker rm -f reasonr-ch
