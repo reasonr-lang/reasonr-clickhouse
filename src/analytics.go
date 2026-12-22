@@ -167,10 +167,13 @@ func (s *Store) EnsureAnalytics(ctx context.Context, l *port.AnalyticsLayout, te
 			s.createDatabase(db),
 			"CREATE TABLE IF NOT EXISTS " + rowsTable(tenant) + ` (
 				type LowCardinality(String), event LowCardinality(String), at DateTime64(6, 'UTC')` + at + `,
-				position UInt64` + pos + `, seq UInt32` + pos + `, id String` + id + `
+				position UInt64` + pos + `, seq UInt32` + pos + `, id String` + id + `,
+				by LowCardinality(Nullable(String))
 			) ENGINE = ` + s.engine("MergeTree") + ` PARTITION BY toYYYYMM(at) ORDER BY (type, event, at, position, seq)
 			SETTINGS min_bytes_for_wide_part = 268435456`,
 			"CREATE TABLE IF NOT EXISTS " + db + ".applied (k UInt8, pos UInt64) ENGINE = " + s.engine("ReplacingMergeTree(pos)") + " ORDER BY k",
+			// Who made the unit of work (committedBy): a table made before 0.8.1 gets it.
+			"ALTER TABLE " + rowsTable(tenant) + " ADD COLUMN IF NOT EXISTS by LowCardinality(Nullable(String))",
 		}
 		// The types' columns in one statement: each ALTER is a change of
 		// the table's metadata, and a new tenant's first rows add many.
@@ -471,7 +474,7 @@ func (s *Store) insert(ctx context.Context, tenant port.Tenant, groups []port.An
 			}
 		}
 	}
-	q := "INSERT INTO " + rowsTable(tenant) + " (type, event, at, position, seq, id"
+	q := "INSERT INTO " + rowsTable(tenant) + " (type, event, at, position, seq, id, by"
 	for _, n := range names {
 		q += ", " + ident(n)
 	}
@@ -520,7 +523,11 @@ func (s *Store) insert(ctx context.Context, tenant port.Tenant, groups []port.An
 			if err != nil {
 				return err
 			}
-			vals := []any{g.Table.Type, r.Event, r.At.UTC(), uint64(r.Position), uint32(r.Seq), id}
+			var by *string
+			if r.By != "" {
+				by = &r.By
+			}
+			vals := []any{g.Table.Type, r.Event, r.At.UTC(), uint64(r.Position), uint32(r.Seq), id, by}
 			for _, name := range names {
 				i, ok := index[name]
 				var x port.Scalar
@@ -1044,6 +1051,8 @@ func (b *aggSQL) expr(e *port.AggExpr) (string, error) {
 			return "event", nil
 		case "committedAt":
 			return "at", nil
+		case "committedBy":
+			return "by", nil
 		}
 		if strings.HasPrefix(e.Column, "@") {
 			if b.q.Table.ScopeColumn(e.Column[1:]) == nil {
