@@ -6,7 +6,7 @@ require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.52.0
 	github.com/google/uuid v1.6.0
 	github.com/shopspring/decimal v1.6.0
-	github.com/reasonr-lang/reasonr-engine/port v0.7.11
+	github.com/reasonr-lang/reasonr-engine/port v0.8.0
 )
 
 require (
